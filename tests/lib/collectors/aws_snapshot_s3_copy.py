@@ -3,16 +3,20 @@
 """Tests the AWSSnapshotS3CopyCollector."""
 
 
+import types
 from typing import Any
 import unittest
 from unittest import mock
 
 import botocore
 
+from libcloudforensics.errors import ResourceCreationError
 from libcloudforensics.providers.aws.internal import account as aws_account
+from dftimewolf.lib import errors
 from dftimewolf.lib.containers import containers
 from dftimewolf.lib.collectors import aws_snapshot_s3_copy
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 
 FAKE_BUCKET = 'fake-bucket'
@@ -281,6 +285,73 @@ class AWSSnapshotS3CopyCollectorTest(modules_test_base.ModuleTestBase):
           's3://fake-bucket/snap-12345678/log.txt',
           's3://fake-bucket/snap-12345678/hlog.txt',
           's3://fake-bucket/snap-12345678/mlog.txt']))
+
+
+class AWSSnapshotS3CopyCollectorErrorTest(modules_test_base.ModuleTestBase):
+  """Tests error handling of the AWSSnapshotS3CopyCollector."""
+
+  _module: aws_snapshot_s3_copy.AWSSnapshotS3CopyCollector  # pyrefly: ignore[bad-override-mutable-attribute]
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(aws_snapshot_s3_copy.AWSSnapshotS3CopyCollector)
+    test_lib.ReplaceAttribute(
+        self, aws_snapshot_s3_copy, 'account',
+        types.SimpleNamespace(AWSAccount=test_lib.Recorder('account')))
+    self._module.region = 'us-east-1'
+    self._module.ec2 = types.SimpleNamespace(
+        exceptions=types.SimpleNamespace(ClientError=ValueError),
+        describe_snapshots=test_lib.Recorder(ValueError('unknown')),
+        describe_availability_zones=test_lib.Recorder({'AvailabilityZones': [
+            {'State': 'impaired', 'ZoneName': 'us-east-1a'}]}))
+
+  def testException(self):
+    """Tests the AWSSnapshotS3CopyException class."""
+    exception = aws_snapshot_s3_copy.AWSSnapshotS3CopyException('message')
+    self.assertEqual((exception.message, str(exception)),
+                     ('message', 'message'))
+
+  def testNoAvailabilityZone(self):
+    """Tests a region without an available zone."""
+    with self.assertRaisesRegex(
+        aws_snapshot_s3_copy.AWSSnapshotS3CopyException,
+        'No suitable availability zone'):
+      self._module._PickAvailabilityZone('')  # pylint: disable=protected-access
+
+  def testMissingSnapshots(self):
+    """Tests that a new bucket is created and unknown snapshots raise."""
+    self._module.bucket = 'bucket'
+    self._module.s3 = types.SimpleNamespace(
+        create_bucket=test_lib.Recorder())
+
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'Could not find the snapshots'):
+      self._module.PreProcess()
+
+    self.assertEqual(
+        self._module.s3.create_bucket.calls, [((), {'Bucket': 'bucket'})])
+    self.assertIsNone(self._module.iam_details)
+
+  def testThreadPoolSize(self):
+    """Tests the number of threads."""
+    self.assertEqual(self._module.GetThreadPoolSize(), 10)
+
+  def testCopyError(self):
+    """Tests a failed copy."""
+    test_lib.ReplaceAttribute(
+        self, aws_snapshot_s3_copy, 'forensics',
+        types.SimpleNamespace(CopyEBSSnapshotToS3Process=test_lib.Recorder(
+            ResourceCreationError('failed', __name__))))
+    test_lib.ReplaceAttribute(
+        self, self._module, '_PickAvailabilityZone',
+        test_lib.Recorder('zone'))
+    self._module.iam_details = {'profile': {'arn': 'arn'}}
+
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'Exception during copy operation'):
+      self._module.Process(containers.AWSSnapshot('snap-1'))
+    self.assertEqual(
+        self._DownstreamGetContainer(containers.AWSS3Object), [])
 
 
 if __name__ == '__main__':

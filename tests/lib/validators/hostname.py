@@ -71,5 +71,16 @@ class HostnameValidatorTest(unittest.TestCase):
       self.validator.Validate(','.join(fqdns), self.recipe_argument)
 
 
+class HostnameValidatorTypeTest(unittest.TestCase):
+  """Tests the type check of HostnameValidator.ValidateSingle."""
+
+  def testValidateSingleNotString(self):
+    """Tests that a value that is not a string fails."""
+    with self.assertRaisesRegex(
+        errors.RecipeArgsValidationFailure, 'Argument value must be a string'):
+      hostname.HostnameValidator().ValidateSingle(
+          5, resources.RecipeArgument(switch='value'))
+
+
 if __name__ == '__main__':
   unittest.main()

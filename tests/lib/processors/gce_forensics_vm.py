@@ -3,6 +3,7 @@
 """Tests the GCEForensicsVM generator."""
 
 
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -13,8 +14,10 @@ from libcloudforensics import errors as lcf_errors
 
 from dftimewolf.lib import errors
 from dftimewolf.lib.containers import containers
+from dftimewolf.lib.processors import gce_forensics_vm
 from dftimewolf.lib.processors.gce_forensics_vm import GCEForensicsVM
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 FAKE_PROJECT = gcp_project.GoogleCloudProject(
     'test-target-project-name',
@@ -242,6 +245,128 @@ class GCEForensicsVMTest(modules_test_base.ModuleTestBase):
         image_project=mock.ANY,
         image_family=mock.ANY
     )
+
+
+class GCEForensicsVMBranchTest(modules_test_base.ModuleTestBase):
+  """Tests VM names, skipping and errors of GCEForensicsVM."""
+
+  _module: GCEForensicsVM  # pyrefly: ignore[bad-override-mutable-attribute]
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(GCEForensicsVM)
+    test_lib.ReplaceAttribute(
+        self, gce_forensics_vm, 'gcp_project', types.SimpleNamespace(
+            GoogleCloudProject=lambda name, default_zone: types.SimpleNamespace(
+                project_id=name, default_zone=default_zone)))
+    self._disks_added = test_lib.Recorder()
+    self._sleep = test_lib.Recorder()
+    self._vm = types.SimpleNamespace(
+        name='vm', GetPowerState=lambda: 'RUNNING',
+        AttachDisk=self._disks_added)
+
+  def _SetUpModule(self, incident_id='', create=True, vm_name=''):
+    """Sets up the module."""
+    self._module.SetUp(
+        'project', incident_id, 'zone', 50, 'pd-standard', 4, 'image-project',
+        'family', create, vm_name)
+
+  def _UseForensics(self, result):
+    """Makes StartAnalysisVm return or raise the result."""
+    start = test_lib.Recorder(result)
+    test_lib.ReplaceAttribute(
+        self, gce_forensics_vm, 'gcp_forensics',
+        types.SimpleNamespace(StartAnalysisVm=start))
+    return start
+
+  def testVMNames(self):
+    """Tests names with and without an incident ID."""
+    self._SetUpModule(incident_id='id-1', vm_name='name')
+    self.assertEqual(self._module.analysis_vm_name, 'name-id-1')
+    self._SetUpModule(incident_id='id-1', vm_name='id-1-name')
+    self.assertEqual(self._module.analysis_vm_name, 'id-1-name')
+
+  def testGeneratedVMName(self):
+    """Tests a generated name without an incident ID."""
+    generate = test_lib.Recorder('generated')
+    test_lib.ReplaceAttribute(
+        self, gce_forensics_vm.common, 'GenerateUniqueInstanceName', generate)
+    self._SetUpModule()
+    self.assertEqual(self._module.analysis_vm_name, 'generated')
+    self.assertEqual(generate.calls[0][0][0], 'gcp-forensics-vm')
+
+  def testSkip(self):
+    """Tests that no VM is created if not requested."""
+    start = self._UseForensics((self._vm, True))
+    self._SetUpModule(create=False)
+    self._module.Process()
+    self.assertEqual(start.calls, [])
+    self.assertEqual(self.messages, [])
+
+  def testCreationError(self):
+    """Tests that a VM that cannot be created raises."""
+    self._UseForensics(
+        lcf_errors.ResourceCreationError('no quota', __name__))
+    self._SetUpModule(incident_id='id')
+    with self.assertRaisesRegex(errors.DFTimewolfError, 'no quota'):
+      self._module.Process()
+    self.assertEqual(
+        self._DownstreamGetContainer(containers.ForensicsVM), [])
+
+  def _AttachDisks(self, attach_result):
+    """Runs Process with a booting VM and one disk to attach."""
+    self._vm.GetPowerState = lambda: 'PROVISIONING'
+    self._vm.AttachDisk = test_lib.Recorder(attach_result)
+    self._UseForensics((self._vm, True))
+    test_lib.ReplaceAttribute(
+        self, gce_forensics_vm, 'time',
+        types.SimpleNamespace(sleep=self._sleep))
+    test_lib.ReplaceAttribute(
+        self, gce_forensics_vm, 'compute',
+        types.SimpleNamespace(GoogleComputeDisk=lambda *args: args))
+    test_lib.ReplaceAttribute(
+        self, gce_forensics_vm.common, 'GenerateUniqueInstanceName',
+        test_lib.Recorder('generated'))
+    self._UpstreamStoreContainer(containers.GCEDisk('disk', 'project'))
+    self._SetUpModule()
+    self._module.Process()
+
+  def testAttachDisk(self):
+    """Tests that the module waits for the VM and attaches the disk."""
+    self._AttachDisks(None)
+    self.assertEqual(
+        self._vm.AttachDisk.calls, [((('project', 'zone', 'disk'),), {})])
+    self.assertEqual(self._sleep.calls, [((10,), {}), ((20,), {})])
+
+  def testAttachDiskInUse(self):
+    """Tests that a disk of another instance only warns."""
+    with self.assertLogs(self._module.logger, level='WARNING') as logs:
+      self._AttachDisks(RuntimeError('RESOURCE_IN_USE_BY_ANOTHER_RESOURCE'))
+    self.assertIn('already attached to another instance', logs.output[0])
+
+  def testAttachDiskError(self):
+    """Tests that other errors are raised."""
+    with self.assertRaisesRegex(RuntimeError, 'quota'):
+      self._AttachDisks(RuntimeError('quota'))
+
+  def testExistingVM(self):
+    """Tests that an existing VM is used, and other projects are skipped."""
+    self._UseForensics((self._vm, False))
+    sleep = test_lib.Recorder()
+    test_lib.ReplaceAttribute(
+        self, gce_forensics_vm, 'time', types.SimpleNamespace(sleep=sleep))
+    test_lib.ReplaceAttribute(
+        self, gce_forensics_vm.common, 'GenerateUniqueInstanceName',
+        test_lib.Recorder('generated'))
+    self._UpstreamStoreContainer(containers.GCEDisk('disk', 'other'))
+    self._SetUpModule()
+
+    with self.assertLogs(self._module.logger, level='DEBUG') as logs:
+      self._module.Process()
+
+    self.assertIn('Instance generated exists: reusing.', '\n'.join(logs.output))
+    self.assertEqual(self._disks_added.calls, [])
+    self.assertEqual(sleep.calls, [((20,), {})])
 
 
 if __name__ == '__main__':

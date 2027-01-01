@@ -12,6 +12,7 @@ import os
 from dftimewolf.lib.containers import containers
 from dftimewolf.lib.processors import workspace_audit_timesketch
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 
 current_dir = os.path.dirname(os.path.realpath(__file__))
@@ -213,6 +214,94 @@ class WorkspaceAuditTimesketchTest(modules_test_base.ModuleTestBase):
     actual_timesketch_record = actual_timesketch_records[0]
     actual_timesketch_record = json.loads(actual_timesketch_record)
     self.assertDictEqual(expected_calendar_record, actual_timesketch_record)
+
+
+class WorkspaceAuditTimesketchRecordTest(modules_test_base.ModuleTestBase):
+  """Tests transformation of single records."""
+
+  _module: workspace_audit_timesketch.WorkspaceAuditTimesketch  # pyrefly: ignore[bad-override-mutable-attribute]
+
+  # pylint: disable=protected-access
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(workspace_audit_timesketch.WorkspaceAuditTimesketch)
+    self._module._all_application_format_strings = {
+        'app': {'known': 'by {actor} id {profileId} [{missing}] {MixedCase}'}}
+
+  def testFlattenParameters(self):
+    """Tests parameters without a name, and with multiple values."""
+    # pyrefly: ignore[bad-argument-type]
+    result = self._module._FlattenParameters([
+        # pyrefly: ignore[bad-argument-type]
+        {'value': 'x'}, {'name': 'Multi', 'multiValue': ['a', 'b']},
+        {'name': 'empty'}])
+
+    self.assertEqual(result, {'multi': 'a, b'})
+    self.assertEqual(len(self.messages), 1)
+    self.assertIn('parameter with no name', self.messages[0].message)
+
+  def testMessageString(self):
+    """Tests the actor, missing fields and lower case fields."""
+    record = {
+        'applicationName': 'app', '_event_name': 'KNOWN',
+        'actor_profileId': '123', 'profileId': '123', 'mixedcase': 'value'}
+    self._module._AddMessageString(record)
+    self.assertEqual(record['message'], 'by 123 id 123 [] value')
+
+  def testMessageStringUnknownApplication(self):
+    """Tests that all fields are used for an unknown event."""
+    record = {'applicationName': 'other', '_event_name': 'event', 'time': 1}
+    with self.assertLogs(self._module.logger, level='WARNING') as logs:
+      self._module._AddMessageString(record)
+    self.assertEqual(record['message'], 'other event')
+    self.assertEqual(len(logs.output), 2)
+
+  def testProcessRecords(self):
+    """Tests that each event of a record becomes one line."""
+    directory = test_lib.UseTemporaryDirectory(self)
+    path = os.path.join(directory, 'log')
+    record = {
+        'actor': {'email': 'a@b'},
+        'id': {'time': 'T', 'applicationName': 'app'},
+        'events': [{'name': 'one'}, {'name': 'two'}]}
+    with open(path, 'w', encoding='utf-8') as file_object:
+      file_object.write(json.dumps(record) + '\n')
+
+    self._module._ProcessLogContainer(
+        containers.WorkspaceLogs('app', path, ''))
+
+    # pyrefly: ignore[missing-attribute]
+    output = self._DownstreamGetContainer(containers.File)[0].path
+    with open(output, encoding='utf-8') as file_object:
+      lines = [json.loads(line) for line in file_object]
+    self.assertEqual(
+        [(line['_event_name'], line['datetime'], line['actor_email'])
+         for line in lines],
+        [('one', 'T', 'a@b'), ('two', 'T', 'a@b')])
+
+  def testEmptyPath(self):
+    """Tests a logs container without a path."""
+    self._module._ProcessLogContainer(containers.WorkspaceLogs('app', '', ''))
+    self.assertIn('empty path', self.messages[0].message)
+    self.assertEqual(self._DownstreamGetContainer(containers.File), [])
+
+  def testTimelineNameWithoutOptions(self):
+    """Tests the name without times and user, and with a filter."""
+    test_lib.UseTemporaryDirectory(self)
+    path = os.path.join(test_lib.CreateTemporaryDirectory(self), 'log')
+    with open(path, 'wb'):
+      pass
+
+    self._module._ProcessLogContainer(
+        containers.WorkspaceLogs('app', path, 'filter', user_key=''))
+    self._module._ProcessLogContainer(
+        containers.WorkspaceLogs('app', path, '', user_key=''))
+
+    self.assertEqual(
+        # pyrefly: ignore[missing-attribute]
+        [item.name for item in self._DownstreamGetContainer(containers.File)],
+        ['Workspace app logs filter filter', 'Workspace app logs'])
 
 
 if __name__ == '__main__':

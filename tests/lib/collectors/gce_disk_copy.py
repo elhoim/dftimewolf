@@ -3,10 +3,12 @@
 """Tests for the GCEDiskCopy collector."""
 
 
+import types
 import typing
 import unittest
 from unittest import mock
 
+from absl.testing import parameterized
 from googleapiclient.errors import HttpError
 import httplib2
 from libcloudforensics.providers.gcp.internal import project as gcp_project
@@ -17,6 +19,7 @@ from dftimewolf.lib import errors
 from dftimewolf.lib.containers import containers
 from dftimewolf.lib.collectors import gce_disk_copy
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 
 FAKE_PROJECT = gcp_project.GoogleCloudProject(
@@ -828,6 +831,113 @@ class GCEDiskCopyTest(modules_test_base.ModuleTestBase):
     mock_get_boot_disk.assert_not_called()
     disks = self._module.GetContainers(containers.GCEDisk)
     self.assertEqual([d.name for d in disks], ['bootdisk', 'disk1', 'disk2'])
+
+
+class GCEDiskCopyWarningTest(modules_test_base.ModuleTestBase):
+  """Tests labels and handling of failures of GCEDiskCopy."""
+
+  _module: gce_disk_copy.GCEDiskCopy  # pyrefly: ignore[bad-override-mutable-attribute]
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(gce_disk_copy.GCEDiskCopy)
+    test_lib.ReplaceAttribute(
+        self, gce_disk_copy, 'gcp_project', types.SimpleNamespace(
+            GoogleCloudProject=lambda name, **unused: types.SimpleNamespace(
+                project_id=name, default_zone='zone')))
+
+  def _SetUpModule(self, **kwargs):
+    """Sets up the module to copy one disk of one instance."""
+    self._module.SetUp(
+        None, 'project', 'zone', 'zone', 'instance', None, False,
+        kwargs.pop('stop_instances', False), **kwargs)
+
+  @parameterized.named_parameters(
+      ('key_value', 'key:a:b', {'key': 'a:b'}),
+      ('value', 'incident', {'dftw-label': 'incident'}))
+  def testLabels(self, label, expected_labels):
+    """Tests that the label is added to a new copy."""
+    copy = types.SimpleNamespace(name='copy', AddLabels=test_lib.Recorder())
+    create = test_lib.Recorder(copy)
+    test_lib.ReplaceAttribute(
+        self, gce_disk_copy, 'gcp_forensics',
+        types.SimpleNamespace(CreateDiskCopy=create))
+    self._SetUpModule(label=label)
+
+    self._module.Process(containers.GCEDisk('disk', 'project'))
+
+    self.assertEqual(copy.AddLabels.calls, [((expected_labels,), {})])
+    self.assertEqual(
+        # pyrefly: ignore[missing-attribute]
+        [item.name for item in self._DownstreamGetContainer(
+            containers.GCEDisk)], ['copy'])
+
+  def testProcessOtherProject(self):
+    """Tests that a disk of another project is not copied."""
+    create = test_lib.Recorder()
+    test_lib.ReplaceAttribute(
+        self, gce_disk_copy, 'gcp_forensics',
+        types.SimpleNamespace(CreateDiskCopy=create))
+    self._SetUpModule()
+
+    self._module.Process(containers.GCEDisk('disk', 'other'))
+
+    self.assertEqual(create.calls, [])
+    self.assertEqual(self._DownstreamGetContainer(containers.GCEDisk), [])
+
+  def testNoStopOrQuarantineAfterWarning(self):
+    """Tests that a warning keeps the instances running."""
+    self._SetUpModule(stop_instances=True, quarantine_instances=True)
+    self._module.warned = True
+    self._module.at_least_one_success = True
+    # pyrefly: ignore[missing-attribute]
+    # pyrefly: ignore[read-only]
+    self._module.source_project.compute = types.SimpleNamespace(
+        GetInstance=test_lib.Recorder())
+
+    with self.assertLogs(self._module.logger, level='WARNING') as logs:
+      self._module.PostProcess()
+
+    self.assertIn('Not stopping instance', logs.output[0])
+    self.assertIn('Not quarantining instance', logs.output[1])
+    self.assertEqual(
+        # pyrefly: ignore[missing-attribute]
+        self._module.source_project.compute.GetInstance.calls, [])
+
+  def testStopAndQuarantineErrors(self):
+    """Tests that errors of stop and quarantine are not critical."""
+    self._SetUpModule(stop_instances=True, quarantine_instances=True)
+    self._module.at_least_one_success = True
+    instance = types.SimpleNamespace(Stop=test_lib.Recorder(
+        lcf_errors.InstanceStateChangeError('cannot stop', __name__)))
+    # pyrefly: ignore[missing-attribute]
+    # pyrefly: ignore[read-only]
+    self._module.source_project.compute = types.SimpleNamespace(
+        GetInstance=test_lib.Recorder(instance))
+    test_lib.ReplaceAttribute(
+        self, gce_disk_copy, 'gcp_forensics', types.SimpleNamespace(
+            InstanceNetworkQuarantine=test_lib.Recorder(
+                lcf_errors.LCFError('cannot quarantine', __name__))))
+
+    self._module.PostProcess()
+
+    self.assertEqual(
+        [(item.message, item.is_error) for item in self.messages],
+        [('cannot stop', True), ('cannot quarantine', True)])
+    self.assertIsNone(self._cache.GetFromCache(
+        self._module.ResumeKey('quarantine:instance')))
+
+  def testGetDisksError(self):
+    """Tests that a RuntimeError of the library is critical."""
+    self._SetUpModule()
+    # pyrefly: ignore[missing-attribute]
+    # pyrefly: ignore[read-only]
+    self._module.source_project.compute = types.SimpleNamespace(
+        GetInstance=test_lib.Recorder(RuntimeError('api failed')))
+
+    with self.assertRaisesRegex(errors.DFTimewolfError, 'api failed'):
+      self._module.PreProcess()
+    self.assertEqual(self._module.GetThreadPoolSize(), 15)
 
 
 if __name__ == '__main__':

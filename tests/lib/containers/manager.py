@@ -732,5 +732,82 @@ class ContainerManagerTest(unittest.TestCase):
         exc_info=True)
 
 
+class ContainerManagerErrorTest(unittest.TestCase):
+  """Tests error handling, callbacks and output of the ContainerManager."""
+
+  def setUp(self):
+    super().setUp()
+    self._logger = logging.Logger('test')
+    self._container_manager = manager.ContainerManager(self._logger)
+
+  def testWithoutRecipe(self):
+    """Tests that methods raise before a recipe is parsed."""
+    with self.assertRaisesRegex(RuntimeError, 'not parsed a recipe'):
+      self._container_manager.CompleteModule('ModuleA')
+    with self.assertRaisesRegex(RuntimeError, 'not parsed a recipe'):
+      self._container_manager.RegisterStreamingCallback(
+          'ModuleA', _TestContainer1, print)
+
+  def testModuleWithoutName(self):
+    """Tests that a recipe module without a name raises."""
+    with self.assertRaisesRegex(RuntimeError, 'Name not set'):
+      self._container_manager.ParseRecipe({'modules': [{}]})
+
+  def testCallbackUnknownModule(self):
+    """Tests that a callback of an unknown module raises."""
+    self._container_manager.ParseRecipe(_TEST_RECIPE)
+    with self.assertRaisesRegex(RuntimeError, 'non-existent module'):
+      self._container_manager.RegisterStreamingCallback(
+          'Unknown', _TestContainer1, print)
+
+  def testCallbacks(self):
+    """Tests that callbacks get containers, and that errors are logged."""
+    self._container_manager.ParseRecipe(_TEST_RECIPE)
+    received = []
+
+    def _Fail(container):
+      raise ValueError(f'bad {container.param:s}')
+
+    self._container_manager.RegisterStreamingCallback(
+        'ModuleD', _TestContainer1, received.append)
+    self._container_manager.RegisterStreamingCallback(
+        'ModuleE', _TestContainer1, _Fail)
+    container = _TestContainer1('one')
+
+    self._container_manager.StoreContainer('ModuleB', container)
+    with self.assertLogs(self._logger, level='ERROR') as logs:
+      self._container_manager.WaitForCallbackCompletion()
+
+    self.assertEqual(received, [container])
+    self.assertIn('encountered error: bad one', logs.output[0])
+    self.assertEqual(
+        self._container_manager.GetContainers('ModuleD', _TestContainer1), [])
+
+  def testDuplicateAndString(self):
+    """Tests that a container is stored once, and the string output."""
+    self._container_manager.ParseRecipe(
+        {'modules': [{'name': 'ModuleA'}]})
+    self._container_manager.RegisterStreamingCallback(
+        'ModuleA', _TestContainer2, print)
+    container = _TestContainer1('one')
+
+    self._container_manager.StoreContainer('ModuleA', container)
+    self._container_manager.StoreContainer('ModuleA', container)
+
+    self.assertEqual(
+        len(self._container_manager.GetContainers('ModuleA', _TestContainer1)),
+        1)
+    self.assertEqual(str(self._container_manager), '\n'.join([
+        'Module: ModuleA',
+        '  Dependencies:',
+        '    ModuleA',
+        '  Callbacks:',
+        f'    test2:[{print!s}]',
+        '  Containers:',
+        '    test1',
+        f'      ModuleA:{container!s}',
+        '']))
+
+
 if __name__ == '__main__':
   unittest.main()

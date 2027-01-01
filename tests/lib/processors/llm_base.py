@@ -2,6 +2,7 @@
 
 
 import json
+import types
 import unittest
 from unittest import mock
 
@@ -14,6 +15,7 @@ from dftimewolf.lib.processors import llm_base
 from dftimewolf.lib.processors.llmproviders import interface
 from dftimewolf.lib.processors.llmproviders import manager as llm_manager
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 
 class FakeLLMProvider(interface.LLMProvider):
@@ -117,6 +119,41 @@ class DataFrameLLMProcessorTest(modules_test_base.ModuleTestBase):
           'Dataframe does not contain all the ' +
           'specified columns - a'
       )
+
+
+class LLMProcessorBaseTest(modules_test_base.ModuleTestBase):
+  """Tests the LLMProcessorBase."""
+
+  _module: llm_base.LLMProcessorBase  # pyrefly: ignore[bad-override-mutable-attribute]
+
+  # pylint: disable=protected-access
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(llm_base.LLMProcessorBase)
+    self._generate = test_lib.Recorder('answer')
+    # pyrefly: ignore[bad-assignment]
+    self._module.provider = types.SimpleNamespace(Generate=self._generate)
+    self._module.model_name = 'model'
+
+  def testPromptWithContent(self):
+    """Tests that content is sent with its MIME type."""
+    self.assertEqual(
+        self._module._PromptLLM('prompt', b'data', 'text/plain'), 'answer')
+    self.assertEqual(self._generate.calls, [((), {
+        'prompt': 'prompt', 'model': 'model', 'mime_type': 'text/plain',
+        'content': b'data'})])
+
+  def testPromptWithoutContent(self):
+    """Tests a prompt with a response schema."""
+    self._module._PromptLLM('prompt', response_schema='schema')
+    self.assertEqual(self._generate.calls, [((), {
+        'prompt': 'prompt', 'model': 'model', 'response_schema': 'schema'})])
+
+  def testProcess(self):
+    """Tests that Process is left to subclasses."""
+    with self.assertRaises(NotImplementedError):
+      self._module.Process()
 
 
 if __name__ == '__main__':

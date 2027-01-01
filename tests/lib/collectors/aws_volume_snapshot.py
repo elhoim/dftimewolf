@@ -3,16 +3,20 @@
 """Tests the AWSVolumeSnapshotCollector."""
 
 
+import types
 from typing import Any
 import unittest
 from unittest import mock
 
 import botocore
 
+from botocore import exceptions as boto_exceptions
 from libcloudforensics.providers.aws.internal import account as aws_account
+from dftimewolf.lib import errors
 from dftimewolf.lib.containers import containers
 from dftimewolf.lib.collectors import aws_volume_snapshot
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 
 FAKE_REGION = 'fake-region-1'
@@ -137,6 +141,49 @@ class AWSVolumeSnapshotCollectorTest(modules_test_base.ModuleTestBase):
     state_snaps = [c.id for c in self._module.GetContainers(
         containers.AWSSnapshot)]
     self.assertEqual(state_snaps, ['snap-01234567', 'snap-12345678'])
+
+
+class AWSVolumeSnapshotCollectorErrorTest(modules_test_base.ModuleTestBase):
+  """Tests error handling of the AWSVolumeSnapshotCollector."""
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(aws_volume_snapshot.AWSVolumeSnapshotCollector)
+    error = boto_exceptions.ClientError(
+        {'Error': {'Code': 'Code', 'Message': 'denied'}}, 'Operation')
+    self._ec2 = types.SimpleNamespace(
+        exceptions=boto_exceptions,
+        describe_volumes=test_lib.Recorder({}),
+        create_snapshot=test_lib.Recorder(error))
+    self._error = error
+    test_lib.ReplaceAttribute(
+        self, aws_volume_snapshot, 'boto3',
+        types.SimpleNamespace(client=test_lib.Recorder(self._ec2)))
+
+  def testNoVolumes(self):
+    """Tests that no volume raises."""
+    self._module.SetUp('', 'region')
+    with self.assertRaisesRegex(errors.DFTimewolfError, 'No volume IDs'):
+      self._module.Process()
+    self.assertEqual(self._ec2.describe_volumes.calls, [])
+
+  def testDescribeError(self):
+    """Tests volumes that cannot be described."""
+    self._ec2.describe_volumes = test_lib.Recorder(self._error)
+    self._module.SetUp('vol-1', 'region')
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'Error encountered describing volumes'):
+      self._module.Process()
+    self.assertEqual(self._ec2.create_snapshot.calls, [])
+
+  def testSnapshotError(self):
+    """Tests a snapshot that cannot be created."""
+    self._module.SetUp('vol-1', 'region')
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'Error encountered snapshotting volumes'):
+      self._module.Process()
+    self.assertEqual(
+        self._DownstreamGetContainer(containers.AWSSnapshot), [])
 
 
 if __name__ == '__main__':

@@ -196,5 +196,26 @@ class GCEImageFromDiskTest(modules_test_base.ModuleTestBase):
         ['earlier-image'])
 
 
+class GCEImageFromDiskOtherProjectTest(modules_test_base.ModuleTestBase):
+  """Tests disks of other projects."""
+
+  _module: gce_image_from_disk.GCEImageFromDisk  # pyrefly: ignore[bad-override-mutable-attribute]
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(gce_image_from_disk.GCEImageFromDisk)
+
+  def testProcessOtherProject(self):
+    """Tests that a disk of another project is skipped."""
+    self._module.source_project = 'project'
+    with self.assertLogs(self._module.logger, level='DEBUG') as logs:
+      self._module.Process(containers.GCEDisk('disk', 'other'))
+    self.assertIn('source project mismatch', logs.output[-1])
+    self.assertEqual(self._DownstreamGetContainer(containers.GCEImage), [])
+    self.assertEqual(self._module.GetThreadPoolSize(), 10)
+    self.assertIs(
+        self._module.GetThreadOnContainerType(), containers.GCEDisk)
+
+
 if __name__ == '__main__':
   unittest.main()

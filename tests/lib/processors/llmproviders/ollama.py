@@ -1,6 +1,7 @@
 """Tests the Ollama LLMprocessor module."""
 
 import json
+import types
 import unittest
 from unittest import mock
 
@@ -8,6 +9,7 @@ import requests
 
 from dftimewolf import config
 from dftimewolf.lib.processors.llmproviders import ollama
+from tests.lib import test_lib
 
 
 def GetMockedResponse(*args, **kwargs):
@@ -135,6 +137,36 @@ class OllamaLLMProviderTest(unittest.TestCase):
             'content': 'chat response to why?'
         }
     )
+
+
+class OllamaLLMProviderOptionsTest(unittest.TestCase):
+  """Tests request options and errors of the OllamaLLMProvider."""
+
+  def setUp(self):
+    super().setUp()
+    test_lib.ReplaceAttribute(self, config.Config, '_extra_config', {
+        'llm_providers': {'ollama': {
+            'options': {'server_url': 'http://fake.ollama:11434'},
+            'models': {'gemma': {'seed': 7, 'top_k': 3}}}}})
+    self._provider = ollama.OllamaLLMProvider()
+
+  def testRequestOptions(self):
+    """Tests that arguments override the configuration and the defaults."""
+    options = self._provider._get_request_options(  # pylint: disable=protected-access
+        'gemma', {'top_k': 5, 'temperature': 0.9})
+    self.assertEqual(options, {
+        'temperature': 0.9, 'seed': 7, 'top_k': 5,
+        'num_predict': ollama.DEFAULT_MAX_OUTPUT_TOKENS})
+
+  def testGenerateError(self):
+    """Tests that an HTTP error raises."""
+    response = types.SimpleNamespace(status_code=500, text='failure')
+    test_lib.ReplaceAttribute(
+        self, self._provider, '_make_post_request',
+        test_lib.Recorder(response))
+    with self.assertRaisesRegex(
+        ValueError, 'Error 500 when generating text: failure'):
+      self._provider.Generate('prompt', 'gemma')
 
 
 if __name__ == '__main__':

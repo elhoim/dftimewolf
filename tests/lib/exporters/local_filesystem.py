@@ -2,6 +2,9 @@
 # -*- coding: utf-8 -*-
 """Tests the local filesystem exporter."""
 
+import os
+import shutil
+import types
 import unittest
 from unittest import mock
 
@@ -9,6 +12,7 @@ from dftimewolf.lib import errors
 from dftimewolf.lib.containers import containers
 from dftimewolf.lib.exporters import local_filesystem
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 
 FAKE_PATHS = {
@@ -112,6 +116,61 @@ class LocalFileSystemTest(modules_test_base.ModuleTestBase):
     self._module.SetUp(target_directory='/nonexistent')
     # pylint: disable=protected-access
     self.assertEqual(self._module._target_directory, '/nonexistent')
+
+
+class LocalFileSystemCopyErrorTest(modules_test_base.ModuleTestBase):
+  """Tests copying real files, and errors of LocalFilesystemCopy."""
+
+  _module: local_filesystem.LocalFilesystemCopy  # pyrefly: ignore[bad-override-mutable-attribute]
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(local_filesystem.LocalFilesystemCopy)
+    self._directory = test_lib.CreateTemporaryDirectory(self)
+    self._source = os.path.join(self._directory, 'source')
+    with open(self._source, 'wb') as file_object:
+      file_object.write(b'data')
+
+  def _Store(self, path):
+    """Stores an input container."""
+    self._UpstreamStoreContainer(containers.File('name', path))
+
+  def testCopyError(self):
+    """Tests a source that does not exist."""
+    self._module.SetUp(self._directory)
+    self._Store(os.path.join(self._directory, 'missing'))
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'Could not copy files to'):
+      self._module.Process()
+    self.assertEqual(self._DownstreamGetContainer(containers.File), [])
+
+  def testCopySameFile(self):
+    """Tests copying a file on itself, which only warns."""
+    self._module.SetUp(self._directory)
+    self._Store(self._source)
+    with self.assertLogs(self._module.logger, level='WARNING') as logs:
+      self._module.Process()
+    self.assertIn('are the same file', logs.output[0])
+    self.assertEqual(self._DownstreamGetContainer(containers.File), [])
+
+  def testCopyTreeError(self):
+    """Tests errors while a directory is copied."""
+    test_lib.ReplaceAttribute(
+        self, local_filesystem, 'shutil', types.SimpleNamespace(
+            copytree=test_lib.Recorder(shutil.Error('partial copy')),
+            Error=shutil.Error, SameFileError=shutil.SameFileError))
+    self._module.SetUp(os.path.join(self._directory, 'target'))
+    self._Store(self._directory)
+    with self.assertRaisesRegex(errors.DFTimewolfError, 'partial copy'):
+      self._module.Process()
+
+  def testCompressError(self):
+    """Tests a source that cannot be compressed."""
+    self._module.SetUp(self._directory, compress=True)
+    self._Store(os.path.join(self._directory, 'missing'))
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'while compressing directory'):
+      self._module.Process()
 
 
 if __name__ == '__main__':

@@ -2,14 +2,19 @@
 # -*- coding: utf-8 -*-
 """Tests the Google Drive collector."""
 
+import os
+import types
 import unittest
 from unittest import mock
 
 from absl.testing import parameterized
+from googleapiclient import errors as googleapi_errors
 
+from dftimewolf.lib import errors
 from dftimewolf.lib.collectors import gdrive
 from dftimewolf.lib.containers import containers
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 
 class GoogleDriveCollectorTest(modules_test_base.ModuleTestBase):
@@ -223,6 +228,135 @@ class GoogleDriveCollectorTest(modules_test_base.ModuleTestBase):
     self.assertSameElements(
         [f["id"] for f in files], ["folder1", "file3", "file4"]
     )
+
+
+class _DriveResource(object):
+  """A Drive API resource stub."""
+
+  def __init__(self, metadata=()):
+    self._metadata = {item.get('id'): item for item in metadata}
+    self.get_media = test_lib.Recorder('request')
+
+  def files(self):  # pylint: disable=invalid-name
+    """Stands in for Resource.files."""
+    return self
+
+  def get(self, fileId):  # pylint: disable=invalid-name
+    """Stands in for files.get."""
+    return types.SimpleNamespace(execute=lambda: self._metadata[fileId])
+
+
+class GoogleDriveCollectorErrorTest(modules_test_base.ModuleTestBase):
+  """Tests error handling of the Google Drive collector."""
+
+  _module: gdrive.GoogleDriveCollector  # pyrefly: ignore[bad-override-mutable-attribute]
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(gdrive.GoogleDriveCollector)
+    self._directory = test_lib.CreateTemporaryDirectory(self)
+    test_lib.ReplaceAttribute(
+        self, gdrive, 'auth', types.SimpleNamespace(
+            GetGoogleOauth2Credential=test_lib.Recorder('credentials')))
+
+  def _UseResource(self, resource):
+    """Makes the discovery library build the resource."""
+    test_lib.ReplaceAttribute(
+        self, gdrive, 'discovery',
+        types.SimpleNamespace(build=test_lib.Recorder(resource)))
+
+  def _UseDownloader(self, next_chunk):
+    """Replaces the download class with one that calls next_chunk."""
+    def _CreateDownloader(out_file, unused_request):
+      return types.SimpleNamespace(
+          next_chunk=lambda num_retries: next_chunk(out_file))
+    test_lib.ReplaceAttribute(
+        self, gdrive, 'MediaIoBaseDownload', _CreateDownloader)
+
+  @parameterized.named_parameters(
+      ('workers', 'folder', '', 0, 'must be at least 1'),
+      ('no_source', '', '', 1, 'Specify either'),
+      ('both_sources', 'folder', 'id', 1, 'mutually exclusive'))
+  def testSetUpErrors(self, folder_id, drive_ids, workers, error):
+    """Tests invalid arguments."""
+    with self.assertRaisesRegex(errors.DFTimewolfError, error):
+      self._module.SetUp(
+          folder_id, False, drive_ids, workers, self._directory)
+
+  def testSetUpOutputDirectoryErrors(self):
+    """Tests output paths that cannot be used."""
+    path = os.path.join(self._directory, 'file')
+    with open(path, 'wb'):
+      pass
+    with self.assertRaisesRegex(errors.DFTimewolfError, 'not a directory'):
+      self._module.SetUp('folder', False, '', 1, path)
+    with self.assertRaisesRegex(errors.DFTimewolfError, 'is not empty'):
+      self._module.SetUp('folder', False, '', 1, self._directory)
+
+  def testProcessSkipsAndFailures(self):
+    """Tests skipped files and a download that raises."""
+    metadata = [
+        {'id': 'folder', 'name': 'a',
+         'mimeType': 'application/vnd.google-apps.folder'},
+        {'id': 'doc', 'name': 'b',
+         'mimeType': 'application/vnd.google-apps.document'},
+        {'id': 'file', 'name': 'c'}]
+    self._UseResource(_DriveResource(metadata))
+
+    def _Fail(unused_file):
+      raise ValueError('broken download')
+
+    self._UseDownloader(_Fail)
+    self._module.SetUp('', False, 'folder,doc,file', 1, self._directory)
+
+    with self.assertLogs(self._module.logger, level='INFO') as logs:
+      self._module.Process()
+
+    output = '\n'.join(logs.output)
+    self.assertIn('Skipping folder: a (folder)', output)
+    self.assertIn('Skipping Google Workspace native file: b (doc)', output)
+    self.assertIn(
+        'Download for file generated an exception: broken download', output)
+    self.assertEqual(self._DownstreamGetContainer(containers.File), [])
+
+  def testFilterFileWithoutID(self):
+    """Tests that a file without an ID is skipped."""
+    with self.assertLogs(self._module.logger, level='INFO') as logs:
+      # pylint: disable-next=protected-access
+      result = self._module._FilterDriveFiles([{'name': 'a'}])
+    self.assertEqual(result, [])
+    self.assertIn('Skipping file with no ID', logs.output[0])
+
+  def testExistingFile(self):
+    """Tests that an existing file is not downloaded again."""
+    path = os.path.join(self._directory, 'existing')
+    with open(path, 'wb') as file_object:
+      file_object.write(b'data')
+
+    with self.assertLogs(self._module.logger, level='WARNING') as logs:
+      # pylint: disable-next=protected-access
+      self.assertTrue(self._module._DownloadFile('id', path))
+
+    self.assertIn('already exists', logs.output[0])
+    with open(path, 'rb') as file_object:
+      self.assertEqual(file_object.read(), b'data')
+
+  def testDownloadHttpError(self):
+    """Tests that an HTTP error raises."""
+    self._UseResource(_DriveResource())
+
+    def _Fail(unused_file):
+      raise googleapi_errors.HttpError(
+          types.SimpleNamespace(status=404, reason='gone'), b'')
+
+    self._UseDownloader(_Fail)
+    # pyrefly: ignore[bad-assignment]
+    self._module._credentials = 'credentials'  # pylint: disable=protected-access
+
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'Failed to download drive ID id'):
+      self._module._DownloadFile(  # pylint: disable=protected-access
+          'id', os.path.join(self._directory, 'output'))
 
 
 if __name__ == "__main__":

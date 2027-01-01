@@ -87,5 +87,34 @@ class ValidatorsManagerTest(unittest.TestCase):
     manager.ValidatorsManager.DeregisterValidator(_TestValidator)
 
 
+class ValidatorsManagerErrorTest(unittest.TestCase):
+  """Tests error handling of the validators manager."""
+
+  def testRegisterTwice(self):
+    """Tests registering a name twice, with and without override."""
+    manager.ValidatorsManager.RegisterValidator(_TestValidator)
+    self.addCleanup(
+        manager.ValidatorsManager.DeregisterValidator, _TestValidator)
+
+    with self.assertRaisesRegex(KeyError, 'already set for: test'):
+      manager.ValidatorsManager.RegisterValidator(_TestValidator)
+    manager.ValidatorsManager.RegisterValidator(_TestValidator, override=True)
+    self.assertIs(
+        manager.ValidatorsManager.GetValidatorByName('test'), _TestValidator)
+
+  def testDeregisterMissing(self):
+    """Tests that deregistering an unknown validator raises."""
+    with self.assertRaisesRegex(KeyError, 'not set for: test2'):
+      manager.ValidatorsManager.DeregisterValidator(_TestValidator2)
+    self.assertIsNone(manager.ValidatorsManager.GetValidatorByName('test2'))
+
+  def testValidateWithoutFormat(self):
+    """Tests that a value without a format is returned unchanged."""
+    value = object()
+    self.assertIs(
+        manager.ValidatorsManager.Validate(value, resources.RecipeArgument()),
+        value)
+
+
 if __name__ == '__main__':
   unittest.main()

@@ -3,18 +3,22 @@
 """Tests the GoogleCloudDiskExport."""
 
 import os
+import types
 import unittest
 from unittest import mock
 
+from absl.testing import parameterized
 from googleapiclient.errors import HttpError
 import httplib2
 from libcloudforensics import errors as lcf_errors
 from libcloudforensics.providers.gcp.internal import project as gcp_project
 from libcloudforensics.providers.gcp.internal import compute
 
+from dftimewolf.lib import errors
 from dftimewolf.lib.containers import containers
 from dftimewolf.lib.exporters import gce_disk_export
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 
 FAKE_SOURCE_PROJECT = gcp_project.GoogleCloudProject(
@@ -239,6 +243,165 @@ class GoogleCloudDiskExportTest(modules_test_base.ModuleTestBase):
     urls = self._module.GetContainers(containers.GCSObject)
     self.assertEqual([u.path for u in urls],
                      ['gs://fake-bucket/fake-image.tar.gz'])
+
+
+def _HttpError(status):
+  """Returns an HTTP error with a status."""
+  return HttpError(httplib2.Response({'status': status}), b'')
+
+
+def _Disk(name, zone='zone', users=None):
+  """Returns a disk stub."""
+  return types.SimpleNamespace(
+      name=name, zone=zone, GetValue=lambda unused_key: users)
+
+
+class GoogleCloudDiskExportBaseErrorTest(modules_test_base.ModuleTestBase):
+  """Tests the disk export base class and errors of the disk export."""
+
+  _module: gce_disk_export.GoogleCloudDiskExport  # pyrefly: ignore[bad-override-mutable-attribute]
+
+  # pylint: disable=protected-access
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(gce_disk_export.GoogleCloudDiskExport)
+    self._disk = _Disk('disk')
+    self._instance = types.SimpleNamespace(
+        GetBootDisk=lambda: self._disk,
+        ListDisks=lambda: {'disk': self._disk},
+        DetachDisk=test_lib.Recorder())
+    self._compute = types.SimpleNamespace(
+        GetDisk=test_lib.Recorder(self._disk),
+        GetInstance=test_lib.Recorder(self._instance))
+    # pyrefly: ignore[bad-assignment]
+    self._module._source_project = types.SimpleNamespace(
+        project_id='project', compute=self._compute)
+
+  def testDiskNotFound(self):
+    """Tests a disk name that does not exist."""
+    self._compute.GetDisk = test_lib.Recorder(RuntimeError('no'))
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'Disk "disk" was not found in project project'):
+      self._module._GetDisksFromNames(['disk'])
+
+  def testInstanceNotFound(self):
+    """Tests an instance that does not exist."""
+    self._compute.GetInstance = test_lib.Recorder(RuntimeError('no instance'))
+    with self.assertRaisesRegex(errors.DFTimewolfError, 'no instance'):
+      self._module._GetDisksFromInstance('vm', False)
+
+  def testInstanceDisks(self):
+    """Tests the boot disk and all disks of an instance."""
+    other = _Disk('other')
+    self._instance.ListDisks = lambda: {'disk': self._disk, 'other': other}
+    self.assertEqual(
+        self._module._GetDisksFromInstance('vm', False), [self._disk])
+    self.assertEqual(
+        self._module._GetDisksFromInstance('vm', True), [self._disk, other])
+
+  def testFindDisksWithoutSource(self):
+    """Tests that an instance name or disks are required."""
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'instance name or disks'):
+      self._module._FindDisksToCopy()
+
+  def testFindDisksBothSources(self):
+    """Tests that disk names are used before the instance name."""
+    self._module._remote_instance_name = 'vm'
+    self._module.source_disk_names = ['disk']
+
+    self.assertEqual(self._module._FindDisksToCopy(), [self._disk])
+    self.assertEqual(self._compute.GetInstance.calls, [])
+    self.assertTrue(self.messages[0].is_error)
+
+  def testFindDisksFromInstance(self):
+    """Tests that the disks of an instance are found, or that none raise."""
+    self._module._remote_instance_name = 'vm'
+    self.assertEqual(self._module._FindDisksToCopy(), [self._disk])
+
+    self._instance.ListDisks = lambda: {}
+    self._module.all_disks = True
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'Could not find any disks'):
+      self._module._FindDisksToCopy()
+
+  @parameterized.named_parameters(
+      ('forbidden', 403, '403 response'),
+      ('not_found', 404, 'GCP resource not found'),
+      ('other', 500, 'HttpError 500'))
+  def testFindDisksHttpError(self, status, expected_message):
+    """Tests HTTP errors while finding disks."""
+    self._compute.GetDisk = test_lib.Recorder(_HttpError(status))
+    self._module.source_disk_names = ['disk']
+    with self.assertRaisesRegex(errors.DFTimewolfError, expected_message):
+      self._module._FindDisksToCopy()
+
+  def testDetachDisks(self):
+    """Tests that only attached disks are detached."""
+    attached = _Disk('attached', users=['projects/p/instances/vm'])
+
+    # pyrefly: ignore[bad-argument-type]
+    self._module._DetachDisks([_Disk('free'), attached])
+
+    self.assertEqual(self._compute.GetInstance.calls, [(('vm',), {})])
+    self.assertEqual(self._instance.DetachDisk.calls, [((attached,), {})])
+
+  @parameterized.named_parameters(
+      ('boot_disk', 400, 'TERMINATED state'),
+      ('other', 500, 'HttpError 500'))
+  def testDetachDisksError(self, status, expected_message):
+    """Tests HTTP errors while detaching disks."""
+    self._instance.DetachDisk = test_lib.Recorder(_HttpError(status))
+    with self.assertRaisesRegex(errors.DFTimewolfError, expected_message):
+      # pyrefly: ignore[bad-argument-type]
+      self._module._DetachDisks([_Disk('disk', users=['vm'])])
+
+  def testSetUpFromInstance(self):
+    """Tests the containers for an instance, in the source project."""
+    test_lib.ReplaceAttribute(
+        self, gce_disk_export, 'gcp_project', types.SimpleNamespace(
+            GoogleCloudProject=lambda name: types.SimpleNamespace(
+                project_id=name, compute=self._compute)))
+
+    self._module.SetUp(
+        'project', 'gs://bucket', '', ' A ,b', 'vm', False, '', 'vmdk', '')
+
+    disks = self._module.GetContainers(containers.GCEDisk)
+    self.assertEqual([disk.name for disk in disks], ['disk', 'a', 'b'])
+    self.assertEqual(disks[0].metadata['SOURCE_DISK'], 'disk')
+    self.assertIs(
+        self._module._analysis_project, self._module._source_project)
+    self.assertEqual(self._module._cloudbuild_zone, 'us-central1-a')
+    self.assertEqual(self._module.GetThreadPoolSize(), 5)
+
+  def testSetUpAnalysisProject(self):
+    """Tests a separate analysis project."""
+    test_lib.ReplaceAttribute(
+        self, gce_disk_export, 'gcp_project', types.SimpleNamespace(
+            GoogleCloudProject=lambda name: types.SimpleNamespace(
+                project_id=name)))
+
+    self._module.SetUp(
+        'project', 'gs://b', 'analysis', '', '', False, '', 'vmdk', 'zone')
+
+    self.assertEqual(self._module._analysis_project.project_id, 'analysis')
+    self.assertEqual(self._module.GetContainers(containers.GCEDisk), [])
+
+  def testProcessOtherProject(self):
+    """Tests that a disk of another project is skipped."""
+    with self.assertLogs(self._module.logger, level='INFO') as logs:
+      self._module.Process(containers.GCEDisk('disk', 'other'))
+    self.assertIn('Source project mismatch', logs.output[0])
+    self.assertEqual(self._DownstreamGetContainer(containers.GCSObject), [])
+
+  def testDeleteImageError(self):
+    """Tests that only a missing image is ignored."""
+    image = types.SimpleNamespace(
+        name='image', Delete=test_lib.Recorder(_HttpError(403)))
+    with self.assertRaises(HttpError):
+      self._module._DeleteImage(image)  # pyrefly: ignore[bad-argument-type]
+
 
 if __name__ == '__main__':
   unittest.main()

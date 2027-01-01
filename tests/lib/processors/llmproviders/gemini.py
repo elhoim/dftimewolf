@@ -2,11 +2,13 @@
 """Tests for Gemini LLMProvider."""
 
 import json
+import types
 import unittest
 from unittest import mock
 
 from dftimewolf import config
 from dftimewolf.lib.processors.llmproviders import gemini
+from tests.lib import test_lib
 
 
 GEMINI_CONFIG = {
@@ -185,6 +187,84 @@ class GeminiLLMProviderTest(unittest.TestCase):
               model='fake-gemini',
               **kwargs
           )
+
+
+class _Model(object):
+  """A generative model stub, which is also its own chat session."""
+
+  def __init__(self, result, history=()):
+    self.generate_content = test_lib.Recorder(result)
+    self.send_message = test_lib.Recorder(result)
+    self.history = list(history)
+
+  def start_chat(self):  # pylint: disable=invalid-name
+    """Stands in for GenerativeModel.start_chat."""
+    return self
+
+
+class GeminiLLMProviderErrorTest(unittest.TestCase):
+  """Tests errors and chat history of the GeminiLLMProvider."""
+
+  def setUp(self):
+    super().setUp()
+    test_lib.ReplaceAttribute(
+        self, config.Config, '_extra_config', GEMINI_CONFIG)
+    test_lib.ReplaceAttribute(
+        self, gemini, 'os', types.SimpleNamespace(
+            environ={'API_KEY': 'key'}))
+    test_lib.ReplaceAttribute(
+        self, gemini.genai, 'configure', test_lib.Recorder())
+
+  def _UseModel(self, provider, model):
+    """Makes the provider use the model stub."""
+    test_lib.ReplaceAttribute(
+        self, provider, '_get_model', test_lib.Recorder(model))
+
+  def testNoCredentials(self):
+    """Tests that an API key or service account is required."""
+    gemini.os.environ.clear()
+    with self.assertRaisesRegex(RuntimeError, 'Could not authenticate'):
+      gemini.GeminiLLMProvider()
+
+  def testGenerateErrors(self):
+    """Tests that errors of the model are logged and raised."""
+    provider = gemini.GeminiLLMProvider()
+    self._UseModel(provider, _Model(ValueError('broken')))
+    for method in (provider.Generate, provider.GenerateWithHistory):
+      with self.assertLogs(gemini.log, level='WARNING') as logs:
+        with self.assertRaisesRegex(ValueError, 'broken'):
+          method('prompt', 'fake-gemini')
+      self.assertIn('Exception while calling Genai: broken', logs.output[0])
+
+  def testEmptyHistoryIsPatched(self):
+    """Tests that empty messages of the history get a text."""
+    provider = gemini.GeminiLLMProvider()
+    empty = types.SimpleNamespace(parts=[])
+    full = types.SimpleNamespace(parts=['part'])
+    model = _Model(types.SimpleNamespace(text='reply'), [empty, full])
+    self._UseModel(provider, model)
+
+    self.assertEqual(
+        provider.GenerateWithHistory('prompt', 'fake-gemini'), 'reply')
+
+    self.assertEqual([part.text for part in empty.parts], ['ack'])
+    self.assertEqual(full.parts, ['part'])
+    self.assertEqual(model.history, [empty, full])
+
+  def testPatchWithoutChatSession(self):
+    """Tests that nothing happens without a chat session."""
+    provider = gemini.GeminiLLMProvider()
+    provider._PatchEmptyChatHistory()  # pylint: disable=protected-access
+    self.assertIsNone(provider.chat_session)
+
+  def testAskGemini(self):
+    """Tests the AskGemini alias."""
+    provider = gemini.GeminiLLMProvider()
+    generate = test_lib.Recorder('answer')
+    test_lib.ReplaceAttribute(self, provider, 'Generate', generate)
+
+    self.assertEqual(provider.AskGemini('question'), 'answer')
+    self.assertEqual(generate.calls, [(('question', 'gemini-1.5-pro'), {})])
 
 
 if __name__ == '__main__':

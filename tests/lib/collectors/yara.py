@@ -1,12 +1,14 @@
 #!/usr/bin/env python
 """Tests the Yeti YaraCollector collectors (YetiYaraCollector)."""
 
+import os
 from unittest import mock
 import unittest
 
 from dftimewolf.lib.collectors import yara
 from dftimewolf.lib.containers import containers
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 
 MOCK_RESPONSE = [{
@@ -94,6 +96,39 @@ class YetiYaraCollectorTest(modules_test_base.ModuleTestBase):
       yara_containers = self._module.GetContainers(
         containers.YaraRule)
       self.assertEqual(len(yara_containers), 0)
+
+
+class LocalYaraCollectorTest(modules_test_base.ModuleTestBase):
+  """Tests for the local Yara collector."""
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(yara.LocalYaraCollector)
+
+  def testProcess(self):
+    """Tests that the rules file is stored as one container."""
+    path = os.path.join(test_lib.CreateTemporaryDirectory(self), 'a.yar')
+    rules = 'rule a {condition: true}\nrule b {condition: true}\n'
+    with open(path, 'w', encoding='utf-8') as file_object:
+      file_object.write(rules)
+    self._module.SetUp(path)
+
+    with self.assertLogs(self._module.logger, level='INFO') as logs:
+      self._ProcessModule()
+
+    self.assertIn('Collected 2 Yara rules', logs.output[0])
+    rule_containers = self._DownstreamGetContainer(containers.YaraRule)
+    self.assertEqual(
+        # pyrefly: ignore[missing-attribute]
+        [(item.name, item.rule_text) for item in rule_containers],
+        [('a.yar', rules)])
+
+  def testProcessWithoutPath(self):
+    """Tests that nothing is stored without a path."""
+    self._module.SetUp('')
+    self._ProcessModule()
+    self.assertEqual(self._DownstreamGetContainer(containers.YaraRule), [])
+
 
 if __name__ == '__main__':
   unittest.main()

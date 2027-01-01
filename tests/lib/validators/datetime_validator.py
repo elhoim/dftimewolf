@@ -134,5 +134,27 @@ class EndTimeValidatorTest(unittest.TestCase):
     self.assertEqual(val, datetime.datetime(
         2024, 1, 1, 9, 13, 0, tzinfo=datetime.timezone.utc))
 
+
+class DatetimeValidatorErrorTest(unittest.TestCase):
+  """Tests error handling of DatetimeValidator."""
+
+  def testValidateNotString(self):
+    """Tests that a value that is not a string fails."""
+    with self.assertRaisesRegex(
+        errors.RecipeArgsValidationFailure, 'Argument value must be a string'):
+      datetime_validator.DatetimeValidator().Validate(
+          5, resources.RecipeArgument(switch='date'))
+
+  def testValidateBadOrderParameter(self):
+    """Tests that a bad before or after parameter is a validator error."""
+    validator = datetime_validator.DatetimeValidator()
+    for parameter in ('before', 'after'):
+      argument = resources.RecipeArgument(
+          switch='date', validation_params={parameter: 'not a date'})
+      with self.assertRaisesRegex(
+          errors.RecipeArgsValidatorError, 'Error in order comparison'):
+        validator.Validate('2024-01-01', argument)
+
+
 if __name__ == '__main__':
   unittest.main()

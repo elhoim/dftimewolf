@@ -8,6 +8,7 @@ from unittest import mock
 from dftimewolf.lib import errors
 from dftimewolf.lib import module
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 
 class _Copier(module.BaseModule):
@@ -89,6 +90,51 @@ class SkipOnResumeIfCompleteTest(modules_test_base.ModuleTestBase):
     with self.assertRaisesRegex(errors.DFTimewolfError, 'No record'):
       self._module.Copy('disk')
     self.assertEqual(self._module.undone, ['disk-copy-1'])
+
+
+class BaseModuleTest(modules_test_base.ModuleTestBase):
+  """Tests methods of BaseModule."""
+
+  _module: _Copier  # pyrefly: ignore[bad-override-mutable-attribute]
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(_Copier)
+
+  def testLogTelemetryNotStrings(self):
+    """Tests that keys and values of telemetry must be strings."""
+    with self.assertRaisesRegex(ValueError, 'keys must be strings'):
+      self._module.LogTelemetry({1: 'value'})  # pyrefly: ignore[bad-argument-type]
+    with self.assertRaisesRegex(ValueError, 'values must be strings'):
+      self._module.LogTelemetry({'key': 1})  # pyrefly: ignore[bad-argument-type]
+    self.assertEqual(self._telemetry.method_calls, [])
+
+  def testCleanUp(self):
+    """Tests that CleanUp publishes nothing."""
+    self._module.CleanUp()
+    self.assertEqual(self.messages, [])
+
+  def testUnserializableArguments(self):
+    """Tests that arguments that JSON cannot hold need a key function."""
+    self._KeepResumeKeys()
+    with self.assertRaisesRegex(TypeError, 'give SkipOnResumeIfComplete a key'):
+      self._module.Copy(object())  # pyrefly: ignore[bad-argument-type]
+    self.assertEqual(self._module.runs, 0)
+
+  def testFailedUndo(self):
+    """Tests that the record error is raised if the undo also fails."""
+    self._KeepResumeKeys()
+    test_lib.ReplaceAttribute(
+        self, self._cache, 'AddToCache',
+        test_lib.Recorder(errors.DFTimewolfError('No record')))
+    test_lib.ReplaceAttribute(
+        self, self._module, 'undone', None)  # append() now raises.
+
+    with self.assertLogs(self._module.logger, level='ERROR') as logs:
+      with self.assertRaisesRegex(errors.DFTimewolfError, 'No record'):
+        self._module.Copy('disk')
+
+    self.assertIn('Cannot undo Copy', logs.output[0])
 
 
 if __name__ == '__main__':

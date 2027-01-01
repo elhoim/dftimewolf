@@ -4,6 +4,8 @@
 
 import unittest
 
+import pandas as pd
+
 from dftimewolf.lib.containers import interface
 
 
@@ -30,6 +32,52 @@ class AttributeContainerTest(unittest.TestCase):
 
     self.assertEqual(len(cont.metadata.keys()), 1)
     self.assertEqual(cont.metadata['source_module'], 'example_module_name')
+
+
+class _FrameContainer(interface.AttributeContainer):
+  """A container with a data frame member."""
+
+  CONTAINER_TYPE = 'frame'
+
+  def __init__(self, data_frame):
+    super().__init__()
+    self.data_frame = data_frame
+
+
+class AttributeContainerEqualityTest(unittest.TestCase):
+  """Tests the equality operator of AttributeContainer."""
+
+  def testEquality(self):
+    """Tests equal and unequal containers."""
+    first = _FrameContainer(pd.DataFrame([1]))
+    second = _FrameContainer(pd.DataFrame([1]))
+    second.SetMetadata('key', 'value')
+    self.assertTrue(first == second)
+    self.assertFalse(first == _FrameContainer(pd.DataFrame([2])))
+    self.assertFalse(first == _FrameContainer(None))
+    self.assertFalse(_FrameContainer(None) == first)
+    self.assertFalse(first == 'first')
+
+  def testDifferentContainerType(self):
+    """Tests that a different CONTAINER_TYPE is not equal."""
+    first = _FrameContainer(1)
+    second = _FrameContainer(1)
+    second.CONTAINER_TYPE = 'other'  # pylint: disable=invalid-name
+    self.assertFalse(first == second)
+
+  def testGivenMetadataAndPrivateAttributes(self):
+    """Tests metadata of the constructor, and hidden private attributes."""
+    container = interface.AttributeContainer(metadata={'key': 'value'})
+    setattr(container, '_private', 1)
+    self.assertEqual(container.metadata, {'key': 'value'})
+    self.assertEqual(container.GetAttributeNames(), ['metadata'])
+
+  def testMissingAttribute(self):
+    """Tests that a missing attribute is not equal."""
+    first = _FrameContainer(1)
+    second = _FrameContainer(1)
+    setattr(first, 'extra', 2)
+    self.assertFalse(first == second)
 
 
 if __name__ == '__main__':

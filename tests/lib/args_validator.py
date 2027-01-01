@@ -83,5 +83,22 @@ class CommaSeparatedValidatorTest(unittest.TestCase):
         validator.Validate('one,two,three', argument_definition)
 
 
+class CommaSeparatedValidatorTypeTest(unittest.TestCase):
+  """Tests the type check of CommaSeparatedValidator."""
+
+  def testValidateNotString(self):
+    """Tests that a value that is not a string fails."""
+
+    class _Validator(args_validator.CommaSeparatedValidator):
+      NAME = 'identity'
+
+      def ValidateSingle(self, argument_value, recipe_argument):
+        return argument_value
+
+    with self.assertRaisesRegex(
+        errors.RecipeArgsValidationFailure, 'Argument value must be a string'):
+      _Validator().Validate(5, resources.RecipeArgument(switch='value'))
+
+
 if __name__ == '__main__':
   unittest.main()
