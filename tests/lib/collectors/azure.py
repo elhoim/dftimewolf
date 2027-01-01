@@ -4,15 +4,19 @@
 
 from __future__ import unicode_literals
 
+import types
 import unittest
 from unittest import mock
 
+from absl.testing import parameterized
 from libcloudforensics.providers.azure.internal import account as az_account
 from libcloudforensics.providers.azure.internal import compute
 
+from dftimewolf.lib import errors
 from dftimewolf.lib.collectors import azure
 from dftimewolf.lib.containers import containers
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 
 # pylint: disable=line-too-long
@@ -294,6 +298,68 @@ class AzureCollectorTest(modules_test_base.ModuleTestBase):
     self.assertEqual(1, len(disks))
     self.assertEqual('fake-disk', disks[0].name)
     mock_GetDisk.assert_called_once()
+
+
+class AzureCollectorErrorTest(modules_test_base.ModuleTestBase):
+  """Tests error handling of the Azure collector."""
+
+  _module: azure.AzureCollector  # pyrefly: ignore[bad-override-mutable-attribute]
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(azure.AzureCollector)
+
+  def _UseAccount(self, **methods):
+    """Sets a source account stub, whose methods are given."""
+    # pyrefly: ignore[bad-assignment]
+    self._module.source_account = types.SimpleNamespace(
+        compute=types.SimpleNamespace(**methods), subscription_id='sub')
+
+  @parameterized.named_parameters(
+      ('no_source', 'profile', 'group', 'key', '', 'instance name or disks'),
+      ('no_key', 'profile', 'group', '', 'vm', 'SSH public key'),
+      ('no_profile', '', 'group', 'key', 'vm', 'remote_profile_name'),
+      ('no_group', 'profile', '', 'key', 'vm', 'remote_profile_name'))
+  def testSetUpErrors(self, profile, group, key, instance, error):
+    """Tests missing arguments."""
+    with self.assertRaisesRegex(errors.DFTimewolfError, error):
+      self._module.SetUp(
+          profile, group, 'incident', key, remote_instance_name=instance)
+    self.assertEqual(
+        self._DownstreamGetContainer(containers.TicketAttribute), [])
+
+  def testDiskNotFound(self):
+    """Tests a disk name that does not exist."""
+    self._UseAccount(GetDisk=test_lib.Recorder(RuntimeError('no')))
+    self._module.disk_names = ['disk']
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'Disk "disk" was not found in subscription sub'):
+      self._module.Process()
+
+  def testInstanceNotFound(self):
+    """Tests an instance that does not exist."""
+    self._UseAccount(
+        GetInstance=test_lib.Recorder(RuntimeError('no instance')))
+    self._module.remote_instance_name = 'vm'
+    with self.assertRaisesRegex(errors.DFTimewolfError, 'no instance'):
+      self._module.Process()
+
+  def testNoSource(self):
+    """Tests that Process needs an instance or disks."""
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'instance name or disks'):
+      self._module.Process()
+
+  def testNoDisks(self):
+    """Tests an instance without disks."""
+    instance = types.SimpleNamespace(ListDisks=lambda: {})
+    self._UseAccount(GetInstance=test_lib.Recorder(instance))
+    self._module.remote_instance_name = 'vm'
+    self._module.all_disks = True
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'Could not find any disks'):
+      self._module.Process()
+
 
 if __name__ == '__main__':
   unittest.main()

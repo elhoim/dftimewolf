@@ -3,10 +3,13 @@
 """Tests for the recipes manager."""
 
 import io
+import os
 import unittest
 
+from dftimewolf.lib import errors
 from dftimewolf.lib import resources
 from dftimewolf.lib.recipes import manager
+from tests.lib import test_lib
 
 
 class TestRecipe(resources.Recipe):
@@ -138,6 +141,45 @@ class RecipesManagerTest(unittest.TestCase):
     self.assertEqual(len(test_manager._recipes), number_of_recipes + 1)
 
     test_manager.DeregisterRecipe(test_recipe)
+
+
+class RecipesManagerErrorTest(unittest.TestCase):
+  """Tests error handling of the recipes manager."""
+
+  # pylint: disable=protected-access
+
+  def testDeregisterMissingRecipe(self):
+    """Tests that deregistering an unknown recipe raises."""
+    test_manager = manager.RecipesManager()
+    with self.assertRaisesRegex(KeyError, 'Recipe not set for name: test'):
+      test_manager.DeregisterRecipe(TestRecipe())
+
+  def testGetMissingRecipe(self):
+    """Tests that getting an unknown recipe raises."""
+    with self.assertRaisesRegex(
+        manager.RecipeNotFoundError, 'Recipe unknown not found'):
+      manager.RecipesManager().GetRecipe('unknown')
+
+  def testReadRecipeFromInvalidFile(self):
+    """Tests that a file that is not JSON raises RecipeParseError."""
+    path = os.path.join(test_lib.CreateTemporaryDirectory(self), 'bad.json')
+    with open(path, 'w', encoding='utf-8') as file_object:
+      file_object.write('{')
+    test_manager = manager.RecipesManager()
+
+    with self.assertRaisesRegex(
+        errors.RecipeParseError, 'Unable to parse recipe file'):
+      test_manager.ReadRecipeFromFile(path)
+    self.assertEqual(test_manager.Recipes(), {})
+
+  def testReadRecipesFromMissingDirectory(self):
+    """Tests that a missing directory adds no recipes."""
+    directory = test_lib.CreateTemporaryDirectory(self)
+    test_manager = manager.RecipesManager()
+
+    test_manager.ReadRecipesFromDirectory(os.path.join(directory, 'missing'))
+
+    self.assertEqual(test_manager.Recipes(), {})
 
 
 if __name__ == '__main__':

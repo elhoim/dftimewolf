@@ -3,15 +3,19 @@
 """Tests the Azure logging collector."""
 
 
+import types
 import unittest
 from unittest import mock
 
+from absl.testing import parameterized
 from azure.core import exceptions as az_exceptions
+from libcloudforensics import errors as lcf_errors
 
 from dftimewolf.lib.collectors import azure_logging
 from dftimewolf.lib.containers import containers
 from dftimewolf.lib import errors
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 
 class AzureLogging(modules_test_base.ModuleTestBase):
@@ -83,6 +87,46 @@ class AzureLogging(modules_test_base.ModuleTestBase):
         az_exceptions.HttpResponseError)
     with self.assertRaises(errors.DFTimewolfError):
       self._ProcessModule()
+
+
+def _HttpResponseError(status_code):
+  """Returns an Azure HTTP error with a status code."""
+  error = az_exceptions.HttpResponseError(message='http error')
+  error.status_code = status_code
+  return error
+
+
+class AzureLogsCollectorErrorTest(modules_test_base.ModuleTestBase):
+  """Tests errors of the Azure logs collector."""
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(azure_logging.AzureLogsCollector)
+    test_lib.UseTemporaryDirectory(self)
+
+  @parameterized.named_parameters(
+      ('credentials',
+       lcf_errors.CredentialsConfigurationError('no credentials', __name__),
+       'Ensure credentials', 'no credentials'),
+      ('authentication', az_exceptions.ClientAuthenticationError('denied'),
+       'Ensure credentials', 'denied'),
+      ('bad_request', _HttpResponseError(400), 'Badly formed', 'http error'),
+      ('forbidden', _HttpResponseError(403), 'permissions', 'http error'),
+      ('not_found', _HttpResponseError(404), 'Resource not found',
+       'http error'))
+  def testProcessError(self, error, hint, expected_message):
+    """Tests that errors are explained and raised."""
+    test_lib.ReplaceAttribute(
+        self, azure_logging, 'lcf_common',
+        types.SimpleNamespace(GetCredentials=test_lib.Recorder(error)))
+    self._module.SetUp('subscription', 'filter')
+
+    with self.assertRaisesRegex(errors.DFTimewolfError, expected_message):
+      self._module.Process()
+
+    self.assertEqual(len(self.messages), 2)
+    self.assertIn(hint, self.messages[0].message)
+    self.assertEqual(self._DownstreamGetContainer(containers.File), [])
 
 
 if __name__ == '__main__':

@@ -101,5 +101,21 @@ class GCEDiskFromImageTest(modules_test_base.ModuleTestBase):
       'fake-disk-two']))
 
 
+class GCEDiskFromImageThreadingTest(modules_test_base.ModuleTestBase):
+  """Tests threading settings."""
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(gce_disk_from_image.GCEDiskFromImage)
+
+  def testThreading(self):
+    """Tests the threading settings."""
+    # pyrefly: ignore[missing-attribute]
+    self.assertEqual(self._module.GetThreadPoolSize(), 10)
+    self.assertIs(
+        self._module.GetThreadOnContainerType(),  # pyrefly: ignore[missing-attribute]
+        containers.GCEImage)
+
+
 if __name__ == '__main__':
   unittest.main()

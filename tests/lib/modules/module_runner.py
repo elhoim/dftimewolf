@@ -2,6 +2,8 @@
 
 # pylint: disable=line-too-long
 
+import logging
+import threading
 import time
 from unittest import mock
 
@@ -9,8 +11,11 @@ from absl.testing import absltest
 from absl.testing import parameterized
 
 from dftimewolf.lib import errors
+from dftimewolf.lib import module as dftw_module
+from dftimewolf.lib import spanner_telemetry
 from dftimewolf.lib.modules import manager as modules_manager
 from dftimewolf.lib.modules import module_runner
+from tests.lib import test_lib
 from tests.test_modules import modules
 from tests.test_modules import test_recipe
 from tests.test_modules import thread_aware_modules
@@ -610,6 +615,190 @@ class ModuleRunnerTest(parameterized.TestCase):
       self._mock_logger.assert_has_calls([mock.call.debug('', exc_info=True)])
 
       self.assertIn(expected_error_message, self._runner.GenerateReport())
+
+
+class _Module(dftw_module.BaseModule):
+  """A module whose SetUp and Process raise what they are told to."""
+
+  def __init__(self, *args, **kwargs):
+    super().__init__(*args, **kwargs)
+    self.process_error = None
+
+  # pylint: disable-next=arguments-differ
+  def SetUp(self, setup_error=None, process_error=None):
+    self.process_error = process_error
+    if setup_error:
+      raise setup_error
+
+  def Process(self):
+    if self.process_error:
+      raise self.process_error
+
+
+class _Preflight(_Module, dftw_module.PreflightModule):
+  """The preflight variant of _Module."""
+
+  def CleanUp(self):
+    self.PublishMessage('cleaned up')
+
+
+class _Span(object):
+  """A recording span stub."""
+
+  def __init__(self):
+    self.statuses = test_lib.Recorder()
+    self.exceptions = test_lib.Recorder()
+
+  def is_recording(self):  # pylint: disable=invalid-name
+    """Stands in for Span.is_recording."""
+    return True
+
+  def set_status(self, code, message=None):  # pylint: disable=invalid-name
+    """Stands in for Span.set_status."""
+    self.statuses(code, message)
+
+  def record_exception(self, error):  # pylint: disable=invalid-name
+    """Stands in for Span.record_exception."""
+    self.exceptions(error)
+
+
+class ModuleRunnerErrorTest(absltest.TestCase):
+  """Tests errors, spans and reports of the ModuleRunner."""
+
+  # pylint: disable=protected-access
+
+  _LOCATIONS = {'_Module': __name__, '_Preflight': __name__}
+
+  def setUp(self):
+    super().setUp()
+    test_lib.ReplaceAttribute(
+        self, modules_manager.ModulesManager, '_module_classes',
+        {'_Module': _Module, '_Preflight': _Preflight})
+    logger = logging.Logger('runner')
+    logger.addHandler(logging.NullHandler())
+    self._published = test_lib.Recorder()
+    self._telemetry = spanner_telemetry.BaseTelemetry(uuid='uuid')
+    self._runner = module_runner.ModuleRunner(
+        logger, self._telemetry, self._published)
+    self._span = _Span()
+    test_lib.ReplaceAttribute(
+        self, module_runner.opentelemetry, 'get_current_span',
+        test_lib.Recorder(self._span))
+
+  def _Run(self, module_args=None, preflight_args=None, runtime_name=None):
+    """Runs a recipe with one module and, optionally, one preflight."""
+    definition = {'name': '_Module', 'wants': [], 'args': module_args or {}}
+    if runtime_name:
+      definition['runtime_name'] = runtime_name
+    recipe = {'name': 'recipe', 'modules': [definition], 'preflights': []}
+    if preflight_args is not None:
+      recipe['preflights'] = [
+          {'name': '_Preflight', 'args': preflight_args}]
+    self._runner.Initialise(recipe, self._LOCATIONS)
+    return self._runner.Run(recipe)
+
+  def _Statuses(self):
+    """Returns the status codes that were set on the span."""
+    return [call[0][0].name for call in self._span.statuses.calls]
+
+  def testSuccess(self):
+    """Tests the spans and report of a successful run."""
+    self.assertEqual(self._Run(preflight_args={}), 0)
+
+    self.assertEqual(self._Statuses(), ['OK', 'OK', 'OK'])
+    self.assertEqual(self._runner.GetErrors(), {})
+    self.assertEqual(self._runner.GenerateReport(), '\n'.join([
+        'Recipe: recipe', 'Workflow ID: uuid', '----------', '_Preflight:',
+        '  cleaned up', '----------']))
+
+  def testUnexpectedSetUpError(self):
+    """Tests that an unexpected error in SetUp stops the module."""
+    error = ValueError('broken')
+    self.assertEqual(self._Run({'setup_error': error}), 1)
+
+    errors_of_module = self._runner.GetErrors()['_Module']
+    self.assertEqual(len(errors_of_module), 1)
+    self.assertTrue(errors_of_module[0].unexpected)
+    self.assertTrue(errors_of_module[0].critical)
+    self.assertEqual(self._span.exceptions.calls, [((error,), {})])
+    self.assertEqual(self._Statuses(), ['ERROR'])
+
+  def testHandledProcessError(self):
+    """Tests an error of Process that the module raised."""
+    error = errors.DFTimewolfError('failed', critical=False)
+    self.assertEqual(self._Run({'process_error': error}), 1)
+
+    self.assertEqual(self._runner.GetErrors()['_Module'], [error])
+    self.assertEqual(self._span.exceptions.calls, [((error,), {})])
+    self.assertEqual(self._published.calls[0][0], (
+        '_Module', 'Error encountered: failed', True))
+
+  def testCriticalErrorOfRun(self):
+    """Tests that a CriticalError of the runner gives 1, and cleans up."""
+    test_lib.ReplaceAttribute(
+        self, self._runner, '_RunModules',
+        test_lib.Recorder(errors.CriticalError('stop')))
+
+    self.assertEqual(self._Run(preflight_args={}), 1)
+
+    self.assertIn('cleaned up', self._runner.GenerateReport())
+
+  def testUnknownModuleClass(self):
+    """Tests a module that is in the mapping but not registered."""
+    recipe = {'name': 'recipe', 'modules': [{'name': 'Unknown'}]}
+    with self.assertRaisesRegex(
+        RuntimeError, 'Could not instantiate module Unknown'):
+      self._runner.Initialise(recipe, {'Unknown': __name__})
+
+  def testImportErrors(self):
+    """Tests a module without a mapping, and a missing Python module."""
+    recipe = {'name': 'recipe', 'modules': [{'name': '_Module'}]}
+    with self.assertRaisesRegex(
+        errors.RecipeParseError, 'may not have been declared'):
+      self._runner.Initialise(recipe, {})
+    with self.assertRaisesRegex(
+        errors.RecipeParseError, 'Cannot find Python module for _Module'):
+      self._runner.Initialise(recipe, {'_Module': 'tests.does_not_exist'})
+
+  def testMalformedRecipe(self):
+    """Tests that Run needs preflights and modules."""
+    recipe = {'name': 'recipe', 'modules': []}
+    self._runner.Initialise(recipe, {})
+    with self.assertRaisesRegex(RuntimeError, 'Recipe is malformed'):
+      self._runner.Run(recipe)
+
+  def testPreviousCriticalError(self):
+    """Tests that a module with a critical error is not set up or run."""
+    definition = {'name': '_Module', 'wants': [], 'args': {}}
+    self._runner.Initialise(
+        {'name': 'recipe', 'modules': [definition]}, self._LOCATIONS)
+    self._runner._errors['_Module'].append(
+        errors.DFTimewolfError('earlier', critical=True))
+    module = self._runner._module_pool['_Module']
+    setup = test_lib.Recorder()
+    process = test_lib.Recorder()
+    test_lib.ReplaceAttribute(self, module, 'SetUp', setup)
+    test_lib.ReplaceAttribute(self, module, 'Process', process)
+
+    # pyrefly: ignore[bad-argument-type]
+    self._runner._SetupModuleThreadCallback(definition)
+    self._runner._threading_event_per_module['_Module'] = threading.Event()
+    # pyrefly: ignore[bad-argument-type]
+    self._runner._RunModuleThreadCallback(definition)
+
+    self.assertEqual((setup.calls, process.calls), ([], []))
+    self.assertTrue(
+        self._runner._threading_event_per_module['_Module'].is_set())
+
+  def testExecutionPlan(self):
+    """Tests the plan with runtime names and without parameters."""
+    recipe = {'name': 'recipe', 'modules': [
+        {'name': '_Module', 'runtime_name': 'first', 'args': {'a': 1}},
+        {'name': '_Module', 'args': {}}]}
+    self._runner.Initialise(recipe, self._LOCATIONS)
+
+    self.assertEqual(self._runner._FormatExecutionPlan(), (
+        'first (_Module):\n  a   1\n_Module:\n  *No params*\n'))
 
 
 if __name__ == '__main__':

@@ -4,15 +4,19 @@
 
 from __future__ import unicode_literals
 
+import types
 import unittest
 from unittest import mock
 
+from absl.testing import parameterized
 from libcloudforensics.providers.aws.internal import account as aws_account
 from libcloudforensics.providers.aws.internal import ebs, ec2
 
+from dftimewolf.lib import errors
 from dftimewolf.lib.collectors import aws
 from dftimewolf.lib.containers import containers
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 with mock.patch('boto3.session.Session._setup_loader') as mock_session:
   mock_session.return_value = None
@@ -253,6 +257,68 @@ class AWSCollectorTest(modules_test_base.ModuleTestBase):
     self.assertEqual(1, len(volumes))
     self.assertEqual('fake-volume-id', volumes[0].volume_id)
     mock_GetVolumeById.assert_called_once()
+
+
+class AWSCollectorErrorTest(modules_test_base.ModuleTestBase):
+  """Tests error handling of the AWS collector."""
+
+  _module: aws.AWSCollector  # pyrefly: ignore[bad-override-mutable-attribute]
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(aws.AWSCollector)
+    self._module.remote_profile_name = 'profile'
+
+  def _UseAccount(self, **methods):
+    """Sets a source account stub, whose methods are given."""
+    service = types.SimpleNamespace(**methods)
+    # pyrefly: ignore[bad-assignment]
+    self._module.source_account = types.SimpleNamespace(
+        ebs=service, ec2=service)
+
+  @parameterized.named_parameters(
+      ('no_source', 'profile', 'zone', '', 'instance name or volume ids'),
+      ('no_profile', '', 'zone', 'id', 'remote_profile_name'),
+      ('no_zone', 'profile', '', 'id', 'remote_profile_name'))
+  def testSetUpErrors(self, profile, zone, instance_id, error):
+    """Tests missing arguments."""
+    with self.assertRaisesRegex(errors.DFTimewolfError, error):
+      self._module.SetUp(profile, zone, 'incident', instance_id)
+    self.assertEqual(
+        self._DownstreamGetContainer(containers.TicketAttribute), [])
+
+  def testVolumeNotFound(self):
+    """Tests a volume ID that does not exist."""
+    self._UseAccount(GetVolumeById=test_lib.Recorder(RuntimeError('no')))
+    self._module.volume_ids = ['vol-1']
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'Volume "vol-1" was not found'):
+      self._module.Process()
+
+  def testInstanceNotFound(self):
+    """Tests an instance that does not exist."""
+    self._UseAccount(
+        GetInstanceById=test_lib.Recorder(RuntimeError('no instance')))
+    self._module.remote_instance_id = 'i-1'
+    with self.assertRaisesRegex(errors.DFTimewolfError, 'no instance'):
+      self._module.Process()
+
+  def testNoVolumes(self):
+    """Tests that no volume to copy raises."""
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'Could not find any volumes'):
+      self._module.Process()
+
+  def testNoMoreDeviceNames(self):
+    """Tests that running out of device names raises."""
+    names = [
+        self._module._FindNextAvailableDeviceName()  # pylint: disable=protected-access
+        for _ in range(11)]
+    self.assertEqual((names[0], names[-1]), ('/dev/sdf', '/dev/sdp'))
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'no more device names'):
+      self._module._FindNextAvailableDeviceName()  # pylint: disable=protected-access
+
 
 if __name__ == '__main__':
   unittest.main()

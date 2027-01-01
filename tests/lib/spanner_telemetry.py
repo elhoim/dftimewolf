@@ -3,8 +3,11 @@
 """Tests for the Telemetry modules."""
 
 import datetime
+import importlib.util
 import os
+import sys
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -14,7 +17,9 @@ try:
 except ImportError:
   HAS_SPANNER = False
 
+from dftimewolf import config
 from dftimewolf.lib import spanner_telemetry
+from tests.lib import test_lib
 
 
 class BaseTelemetryTest(unittest.TestCase):
@@ -223,6 +228,127 @@ class GoogleCloudSpannerTelemetryTest(unittest.TestCase):
     self.assertLess(
         abs(datetime.datetime.now(datetime.timezone.utc) - logged),
         datetime.timedelta(minutes=1))
+
+
+class _PermissionDenied(Exception):
+  """Stands in for google.api_core.exceptions.PermissionDenied."""
+
+
+class SpannerImportTest(unittest.TestCase):
+  """Tests whether Spanner is detected."""
+
+  def _LoadModule(self, spanner_module):
+    """Loads a second copy of the module with a Spanner module or None."""
+    name = 'google.cloud.spanner'
+    if name in sys.modules:
+      self.addCleanup(sys.modules.__setitem__, name, sys.modules[name])
+    else:
+      self.addCleanup(sys.modules.pop, name, None)
+    sys.modules[name] = spanner_module
+    google_cloud = importlib.import_module('google.cloud')
+    if 'spanner' in vars(google_cloud):
+      self.addCleanup(setattr, google_cloud, 'spanner', google_cloud.spanner)
+      # pyrefly: ignore[missing-attribute]
+      del google_cloud.spanner
+
+    spec = importlib.util.spec_from_file_location(
+        'spanner_telemetry_copy', spanner_telemetry.__file__)
+    # pyrefly: ignore[bad-argument-type]
+    module = importlib.util.module_from_spec(spec)
+    # pyrefly: ignore[missing-attribute]
+    sys.modules[spec.name] = module
+    # pyrefly: ignore[missing-attribute]
+    self.addCleanup(sys.modules.pop, spec.name, None)
+    spec.loader.exec_module(module)  # pyrefly: ignore[missing-attribute]
+    return module
+
+  def testImport(self):
+    """Tests with and without the Spanner library."""
+    self.assertTrue(
+        self._LoadModule(types.ModuleType('google.cloud.spanner')).HAS_SPANNER)
+    self.assertFalse(self._LoadModule(None).HAS_SPANNER)
+
+
+class SpannerTelemetryStubTest(unittest.TestCase):
+  """Tests GoogleCloudSpannerTelemetry with a stub of the Spanner library."""
+
+  def setUp(self):
+    super().setUp()
+    self._error = None
+    self._rows: list[list[str]] = []
+    self._insert = test_lib.Recorder()
+    database = types.SimpleNamespace(run_in_transaction=self._RunInTransaction)
+    instance = types.SimpleNamespace(
+        database=test_lib.Recorder(database))
+    client = types.SimpleNamespace(instance=test_lib.Recorder(instance))
+    self._client_factory = test_lib.Recorder(client)
+    self._Replace('spanner', types.SimpleNamespace(
+        Client=self._client_factory,
+        param_types=types.SimpleNamespace(STRING='STRING')))
+    self._Replace('exceptions', types.SimpleNamespace(
+        PermissionDenied=_PermissionDenied))
+    self._Replace('HAS_SPANNER', True)
+    test_lib.ReplaceAttribute(self, config.Config, '_extra_config', {
+        'telemetry': {
+            'type': 'google_cloud_spanner',
+            'config': {'spanner': {
+                'enabled': True, 'project_name': 'project',
+                'instance_name': 'instance', 'database_name': 'database'}}}})
+
+  def _Replace(self, name, value):
+    """Replaces an attribute of the module."""
+    test_lib.ReplaceAttribute(self, spanner_telemetry, name, value)
+
+  def _RunInTransaction(self, function, *args, **kwargs):
+    """Runs a transaction function, or raises the error."""
+    if self._error:
+      raise self._error
+    transaction = types.SimpleNamespace(
+        insert=self._insert, execute_sql=test_lib.Recorder(self._rows))
+    function(transaction, *args, **kwargs)
+
+  def testLogAndFormat(self):
+    """Tests the module functions with the configured object."""
+    telemetry = spanner_telemetry.GetTelemetry(uuid='uuid')
+    self.assertIsInstance(
+        telemetry, spanner_telemetry.GoogleCloudSpannerTelemetry)
+    self._rows.append(['uuid', 'time', 'module', 'recipe', 'key'])
+
+    spanner_telemetry.LogTelemetry('key', 'value', 'module')
+    result = telemetry.FormatTelemetry()
+
+    insert = self._insert.calls[0][1]
+    self.assertEqual(insert['table'], 'Telemetry')
+    row = dict(zip(insert['columns'], insert['values'][0]))
+    self.assertEqual(
+        (row['key'], row['value'], row['source_module']),
+        ('key', 'value', 'module'))
+    self.assertEqual(
+        result,
+        'Telemetry information for: uuid\n\ttime:\t\tmodule - recipe: key')
+    self.assertEqual(
+        self._client_factory.calls[0], ((), {'project': 'project'}))
+
+  def testFormatTelemetryFunction(self):
+    """Tests the FormatTelemetry function of the module."""
+    self.assertRegex(
+        spanner_telemetry.FormatTelemetry(),
+        '^Telemetry information for: [0-9a-f-]{36}$')
+
+  def testErrors(self):
+    """Tests that database errors only warn."""
+    telemetry = spanner_telemetry.GetTelemetry(uuid='uuid')
+    for error, message in (
+        (_PermissionDenied('denied'), 'Permission denied'),
+        (ValueError('broken'), 'Could not send telemetry: broken')):
+      self._error = error
+      with self.assertLogs(spanner_telemetry.logger, level='WARNING') as logs:
+        telemetry.LogTelemetry('key', 'value', 'module')
+        self.assertEqual(telemetry.FormatTelemetry(), '')
+      self.assertEqual(len(logs.output), 2)
+      for line in logs.output:
+        self.assertIn(message, line)
+
 
 if __name__ == '__main__':
   unittest.main()

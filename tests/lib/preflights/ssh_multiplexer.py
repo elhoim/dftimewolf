@@ -5,8 +5,10 @@
 import unittest
 from unittest import mock
 
+from dftimewolf.lib import errors
 from dftimewolf.lib.preflights import ssh_multiplexer
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 
 class SSHMultiplexer(modules_test_base.ModuleTestBase):
@@ -49,6 +51,37 @@ class SSHMultiplexer(modules_test_base.ModuleTestBase):
       'ControlPath=~/.ssh/ctrl-dftw-8f473cb2-db6d-4ce5-8d81-ed15d4f38fc5',
       'fakehost'
     ])
+
+
+class SSHMultiplexerFailureTest(modules_test_base.ModuleTestBase):
+  """Tests failures of the SSH multiplexer preflight."""
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(ssh_multiplexer.SSHMultiplexer)
+    self._call = test_lib.Recorder(255)
+    test_lib.ReplaceAttribute(
+        self, ssh_multiplexer.subprocess, 'call', self._call)
+
+  def testProcessFailure(self):
+    """Tests that Process fails if SSH cannot connect."""
+    self._module.SetUp('fakehost', '', 'key', [])
+
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'Unable to SSH to host fakehost.'):
+      self._module.Process()
+
+    self.assertEqual(self._call.calls[0][0][0][:4], ['ssh', '-q', '-i', 'key'])
+    self.assertIsNone(self._cache.GetFromCache('ssh_control'))
+
+  def testCleanUpFailure(self):
+    """Tests that CleanUp logs an error if SSH fails."""
+    self._module.SetUp('fakehost', '', '', [])
+
+    with self.assertLogs(self._module.logger, level='ERROR') as logs:
+      self._module.CleanUp()
+
+    self.assertIn('Error cleaning up', logs.output[0])
 
 
 if __name__ == '__main__':

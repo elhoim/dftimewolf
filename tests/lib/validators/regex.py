@@ -47,5 +47,15 @@ class RegexValidatorTest(unittest.TestCase):
       self.validator.Validate('tuvwxy', self.recipe_argument)
 
 
+class RegexValidatorTypeTest(unittest.TestCase):
+  """Tests the type check of RegexValidator.ValidateSingle."""
+
+  def testValidateSingleNotString(self):
+    """Tests that a value that is not a string fails."""
+    with self.assertRaisesRegex(
+        errors.RecipeArgsValidationFailure, 'Argument value must be a string'):
+      regex.RegexValidator().ValidateSingle(5, resources.RecipeArgument(switch='value'))
+
+
 if __name__ == '__main__':
   unittest.main()

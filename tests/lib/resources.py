@@ -43,5 +43,23 @@ class RecipeTest(unittest.TestCase):
     self.assertEqual(help_string, expected_help_string)
 
 
+class RecipeTestParamsTest(unittest.TestCase):
+  """Tests the GetTestParams function of Recipe."""
+
+  def testGetTestParams(self):
+    """Tests parameters, empty parameters and a missing field."""
+    recipe = resources.Recipe('', {'name': 'a', 'test_params': 'one --two'}, [])
+    self.assertEqual(recipe.GetTestParams(), ['one', '--two'])
+
+    recipe = resources.Recipe('', {'name': 'a', 'test_params': ''}, [])
+    self.assertEqual(recipe.GetTestParams(), [])
+
+    recipe = resources.Recipe('', {'name': 'a'}, [])
+    with self.assertRaisesRegex(
+        resources.NoTestParamsError, 'No test parameters'):
+      recipe.GetTestParams()
+    self.assertEqual(recipe.GetHelpString(), f' {"a":<35s}No description\n')
+
+
 if __name__ == '__main__':
   unittest.main()

@@ -70,5 +70,14 @@ class ModulesManagerTest(unittest.TestCase):
     manager.ModulesManager.DeregisterModule(TestModule)
 
 
+class ModulesManagerErrorTest(unittest.TestCase):
+  """Tests error handling of the modules manager."""
+
+  def testDeregisterMissingModule(self):
+    """Tests that deregistering an unknown module raises."""
+    with self.assertRaisesRegex(KeyError, 'not set for: TestModule'):
+      manager.ModulesManager.DeregisterModule(TestModule)
+
+
 if __name__ == '__main__':
   unittest.main()

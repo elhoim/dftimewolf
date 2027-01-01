@@ -2,14 +2,18 @@
 # -*- coding: utf-8 -*-
 """Tests the S3ToGCSCopy module."""
 
+import types
 import unittest
 from unittest import mock
 
+from libcloudforensics.errors import ResourceCreationError
 from libcloudforensics.providers.gcp.internal import project as gcp_project
 
+from dftimewolf.lib import errors
 from dftimewolf.lib.containers import containers
 from dftimewolf.lib.exporters import s3_to_gcs
 from tests.lib import modules_test_base
+from tests.lib import test_lib
 
 
 FAKE_AWS_REGION = 'fake-region-1'
@@ -139,6 +143,103 @@ class S3ToGCSCopyTest(modules_test_base.ModuleTestBase):
         c in self._module.GetContainers(containers.GCSObject)]
 
     self.assertEqual(sorted(expected_output), sorted(actual_output))
+
+
+class S3ToGCSCopyErrorTest(modules_test_base.ModuleTestBase):
+  """Tests bucket handling and errors of S3ToGCSCopy."""
+
+  _module: s3_to_gcs.S3ToGCSCopy  # pyrefly: ignore[bad-override-mutable-attribute]
+
+  def setUp(self):
+    super().setUp()
+    self._InitModule(s3_to_gcs.S3ToGCSCopy)
+    request = types.SimpleNamespace(
+        execute=lambda: {'accountEmail': 'account@host'})
+    accounts = types.SimpleNamespace(get=lambda projectId: request)
+    self._storage = types.SimpleNamespace(
+        CreateBucket=test_lib.Recorder(),
+        ListBuckets=test_lib.Recorder([]))
+    self._project = types.SimpleNamespace(
+        storage=self._storage,
+        storagetransfer=types.SimpleNamespace(
+            GcstApi=lambda: types.SimpleNamespace(
+                googleServiceAccounts=lambda: accounts),
+            S3ToGCS=test_lib.Recorder()))
+    test_lib.ReplaceAttribute(
+        self, s3_to_gcs, 'gcp_project', types.SimpleNamespace(
+            GoogleCloudProject=test_lib.Recorder(self._project)))
+    self._policy = types.SimpleNamespace(bindings=[], version=1)
+    self._bucket = types.SimpleNamespace(
+        get_iam_policy=test_lib.Recorder(self._policy),
+        set_iam_policy=test_lib.Recorder())
+    test_lib.ReplaceAttribute(
+        self, s3_to_gcs, 'storage_client',
+        lambda project: types.SimpleNamespace(
+            get_bucket=lambda unused_name: self._bucket))
+
+  def testSetUpWithoutBucket(self):
+    """Tests that a destination bucket is required."""
+    with self.assertRaisesRegex(
+        errors.DFTimewolfError, 'No destination GCP bucket'):
+      self._module.SetUp('region', 'project', '', 's3://a/b')
+    self.assertEqual(
+        self._module.GetContainers(containers.AWSS3Object), [])
+
+  def testPreProcessCreatesBucket(self):
+    """Tests that a bucket is created, and the account gets access."""
+    self._module.SetUp('region', 'project', 'bucket')
+
+    self._module.PreProcess()
+    self._module.PostProcess()
+
+    self.assertEqual(self._storage.CreateBucket.calls, [(('bucket',), {})])
+    self.assertEqual(self._policy.version, 3)
+    self.assertEqual(self._policy.bindings, [
+        {'role': 'roles/storage.legacyBucketWriter',
+         'members': ['serviceAccount:account@host']},
+        {'role': 'roles/storage.objectViewer',
+         'members': ['serviceAccount:account@host']}])
+    self.assertEqual(
+        self._bucket.set_iam_policy.calls, [((self._policy,), {})])
+
+  def testPreProcessExistingBucket(self):
+    """Tests that an existing bucket is not created."""
+    self._storage.ListBuckets = test_lib.Recorder([{'id': 'bucket'}])
+    self._module.SetUp('region', 'project', 'bucket')
+    self._module.PreProcess()
+    self.assertEqual(self._storage.CreateBucket.calls, [])
+
+  def testBucketCreationError(self):
+    """Tests that a bucket that cannot be created raises."""
+    self._storage.CreateBucket = test_lib.Recorder(
+        ResourceCreationError('no quota', __name__))
+    self._module.SetUp('region', 'project', 'bucket')
+    with self.assertRaisesRegex(errors.DFTimewolfError, 'no quota'):
+      self._module.PreProcess()
+    self.assertEqual(self._bucket.set_iam_policy.calls, [])
+
+  def testPermissionError(self):
+    """Tests that an error to set permissions raises."""
+    self._bucket.set_iam_policy = test_lib.Recorder(ValueError('denied'))
+    self._module.SetUp('region', 'project', 'bucket')
+    with self.assertRaisesRegex(errors.DFTimewolfError, 'denied'):
+      self._module.PreProcess()
+
+  def testProcessFilter(self):
+    """Tests that only objects that match the filter are copied."""
+    self._module.SetUp(
+        'region', 'project', 'bucket', object_filter='s3://a/keep')
+
+    self._module.Process(containers.AWSS3Object('s3://a/skip'))
+    self._module.Process(containers.AWSS3Object('s3://a/keep'))
+
+    self.assertEqual(self._project.storagetransfer.S3ToGCS.calls, [
+        (('s3://a/keep', 'regiona', 'gs://bucket'), {})])
+    self.assertEqual(
+        # pyrefly: ignore[missing-attribute]
+        [item.path for item in self._DownstreamGetContainer(
+            containers.GCSObject)], ['gs://bucket/keep'])
+    self.assertEqual(self._module.GetThreadPoolSize(), 30)
 
 
 if __name__ == '__main__':

@@ -2,11 +2,13 @@
 """Tests for VertexAI LLMProvider."""
 
 import json
+import types
 import unittest
 from unittest import mock
 
 from dftimewolf import config
 from dftimewolf.lib.processors.llmproviders import vertex_ai
+from tests.lib import test_lib
 
 
 VERTEX_AI_CONFIG = {
@@ -168,6 +170,45 @@ class VertexAILLMProviderTest(unittest.TestCase):
         safety_settings=[],
         system_instruction='You are the top dog.'
     )
+
+
+class VertexAILLMProviderErrorTest(unittest.TestCase):
+  """Tests errors of the VertexAILLMProvider."""
+
+  def setUp(self):
+    super().setUp()
+    test_lib.ReplaceAttribute(
+        self, config.Config, '_extra_config', VERTEX_AI_CONFIG)
+    self._environ = {'GOOGLE_APPLICATION_CREDENTIALS': 'path'}
+    test_lib.ReplaceAttribute(
+        self, vertex_ai, 'os', types.SimpleNamespace(
+            environ=self._environ, path=vertex_ai.os.path))
+    self._init = test_lib.Recorder()
+    test_lib.ReplaceAttribute(self, vertex_ai.vertexai, 'init', self._init)
+
+  def testNoCredentials(self):
+    """Tests that a credential is required."""
+    self._environ.clear()
+    with self.assertRaisesRegex(RuntimeError, 'Could not authenticate'):
+      vertex_ai.VertexAILLMProvider()
+    self.assertEqual(self._init.calls, [])
+
+  def testGenerateErrors(self):
+    """Tests that errors of the model are logged and raised."""
+    provider = vertex_ai.VertexAILLMProvider()
+    chat = types.SimpleNamespace(
+        send_message=test_lib.Recorder(ValueError('broken')))
+    model = types.SimpleNamespace(
+        generate_content=test_lib.Recorder(ValueError('broken')),
+        start_chat=lambda: chat)
+    test_lib.ReplaceAttribute(
+        self, provider, '_get_model', test_lib.Recorder(model))
+
+    for method in (provider.Generate, provider.GenerateWithHistory):
+      with self.assertLogs(vertex_ai.log, level='WARNING') as logs:
+        with self.assertRaisesRegex(ValueError, 'broken'):
+          method('prompt', 'fake-gemini')
+      self.assertIn('Exception while calling VertexAI: broken', logs.output[0])
 
 
 if __name__ == '__main__':
